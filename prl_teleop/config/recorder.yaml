@@ -1,0 +1,29 @@
+# Episode recorder (prl_teleop recorder_node). Same dataset format as teleop_share's recorder.
+record:
+  hf_namespace: mantis           # dataset repo = <hf_namespace>/<RECORD_NAME> when RECORD_NAME is set
+  repo_id: mantis/teleop_right   # used only when RECORD_NAME is unset
+  root: /home/ros/share/lerobot_data   # dataset dir (+ /<RECORD_NAME>)
+  task: "Teleoperated manipulation on the mantis right arm"   # RECORD_TASK overrides it
+  fps: 15                        # MUST equal the primary camera rate: one frame per primary image
+  # Feature name -> colour image topic (becomes observation.images.<name>).
+  # Names as in teleop_share: echo = left, foxtrot = right, golf = front. Comment out the ones not running.
+  cameras:
+    front: /camera/golf_camera/color/image_raw
+    left: /camera/echo_camera/color/image_raw
+    right: /camera/foxtrot_camera/color/image_raw
+  # Optional 16UC1 depth keyed by its colour camera (observation.images.<name>_depth).
+  depth_cameras:
+    front: /camera/golf_camera/depth/image_raw
+    left: /camera/echo_camera/depth/image_raw
+    right: /camera/foxtrot_camera/depth/image_raw
+  primary_cam: left             # echo = hardware-sync primary (the others are secondary_synced)
+  # Joint names in the dataset (`<name>.pos`), in arm_joints order (right arm). Empty = the real
+  # joint names. Set the teleop_share names to mix datasets / reuse their policy client:
+  # [left_shoulder_pan_joint, left_shoulder_lift_joint, left_elbow_joint,
+  #  left_wrist_1_joint, left_wrist_2_joint, left_wrist_3_joint]
+  joint_feature_names: []
+  pair_tol_s: 0.050              # max stamp gap between the primary and every other image
+  min_frames: 15                 # shorter episodes are discarded on stop
+  vcodec: libsvtav1
+  # Calibrated camera poses copied into meta/extrinsics.json (warns and writes none if missing).
+  camera_extrinsics_file: /home/ros/share/mantis_ws/src/prl_ur5_robot_configuration/config/fixed_cameras/dataset_collection.yaml
