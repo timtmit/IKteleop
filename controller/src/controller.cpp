@@ -478,6 +478,10 @@ Eigen::VectorXd Controller::compute_ik_target(const IkSample & sample, double no
   }
   ik_stale_ = stale;
 
+  // The sample is held for one ik_period before extrapolating: the command interpolates between the
+  // last two samples (+ik_period of lag, measured 20 ms) but stays smooth. Extrapolating from the
+  // stamp (elapsed = age) was tried: only ~4 ms gained on the real robot and a visibly noisier
+  // command (the IK velocity, a finite difference of the tracked pose, carries its jitter).
   const double elapsed = (ik_period_ > 0.0)
                            ? std::clamp(age - ik_period_, 0.0, std::max(0.0, horizon - ik_period_))
                            : std::clamp(age, 0.0, horizon);
@@ -540,8 +544,10 @@ const Eigen::VectorXd & Controller::compute_command(double now, double dt)
   {
     if (!holding_)
     {
-      std::cerr << "[controller] Unsafe command detected, holding measured state\n";
-      hold_q_ = q_current_;
+      std::cerr << "[controller] Unsafe command detected, holding last safe command\n";
+      // Last validated command, not the measured state: with servoj lookahead the measurement lags
+      // the command, so holding q_current_ would make the arm jump backward.
+      hold_q_ = last_safe_command_;
       holding_ = true;
     }
     last_safe_command_ = hold_q_;
