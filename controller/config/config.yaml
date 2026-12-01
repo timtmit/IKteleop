@@ -37,3 +37,6 @@ controller:
     robot_description_semantic_topic: "robot_srdf_description"
     target_topic: "~/target"
     robot_description_timeout: 10.0
+    # Publish the command written to the hardware on ~/command (JointState, stamped at update) through a
+    # realtime publisher. Profiling only (teleop_latency.py splits controller vs UR lag with it).
+    publish_command: false

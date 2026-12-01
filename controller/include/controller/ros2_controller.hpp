@@ -10,6 +10,7 @@
 #include "controller_interface/controller_interface.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_lifecycle/state.hpp"
+#include "realtime_tools/realtime_publisher.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/string.hpp"
 
@@ -54,6 +55,13 @@ private:
 
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr ik_subscription_;
   void ik_callback(const sensor_msgs::msg::JointState::SharedPtr msg);
+
+  // Command written to the hardware each cycle, stamped at update (latency profiling, plotting).
+  // Only created when the publish_command parameter is true.
+  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr command_publisher_;
+  std::unique_ptr<realtime_tools::RealtimePublisher<sensor_msgs::msg::JointState>>
+    rt_command_publisher_;
+  sensor_msgs::msg::JointState command_msg_;  // preallocated in on_configure
 
   // Claimed handles, ordered as active_joint_names_ (command) / state_joint_names_ (state).
   std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>>

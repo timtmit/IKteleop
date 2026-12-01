@@ -37,6 +37,7 @@ controller_interface::CallbackReturn Ros2Controller::on_init()
       "robot_description_semantic_topic", "robot_description_semantic");
     node->declare_parameter<std::string>("target_topic", "~/target");
     node->declare_parameter<double>("robot_description_timeout", robot_description_timeout_);
+    node->declare_parameter<bool>("publish_command", false);
 
     active_joint_names_ = node->get_parameter("active_joint_names").as_string_array();
     passive_joint_names_ = node->get_parameter("passive_joint_names").as_string_array();
@@ -184,6 +185,20 @@ controller_interface::CallbackReturn Ros2Controller::on_configure(
   ik_subscription_ = node->create_subscription<sensor_msgs::msg::JointState>(
     target_topic_, rclcpp::SystemDefaultsQoS(),
     std::bind(&Ros2Controller::ik_callback, this, std::placeholders::_1));
+
+  // Off by default: nothing is created and update() skips it.
+  rt_command_publisher_.reset();
+  command_publisher_.reset();
+  if (node->get_parameter("publish_command").as_bool())
+  {
+    command_publisher_ = node->create_publisher<sensor_msgs::msg::JointState>(
+      "~/command", rclcpp::SystemDefaultsQoS());
+    rt_command_publisher_ =
+      std::make_unique<realtime_tools::RealtimePublisher<sensor_msgs::msg::JointState>>(
+      command_publisher_);
+    command_msg_.name = active_joint_names_;
+    command_msg_.position.assign(active_joint_names_.size(), 0.0);
+  }
 
   return controller_interface::CallbackReturn::SUCCESS;
 }
@@ -372,11 +387,22 @@ controller_interface::return_type Ros2Controller::update(
     return controller_interface::return_type::OK;
   }
 
-  const Eigen::VectorXd & q_cmd =
-    controller_.compute_command(get_node()->now().seconds(), period.seconds());
+  const rclcpp::Time now = get_node()->now();
+  const Eigen::VectorXd & q_cmd = controller_.compute_command(now.seconds(), period.seconds());
   for (size_t i = 0; i < active_joint_names_.size(); ++i)
   {
     cmd_position_handles_[i].get().set_value(q_cmd[static_cast<Eigen::Index>(i)]);
+  }
+  if (rt_command_publisher_)
+  {
+    for (size_t i = 0; i < active_joint_names_.size(); ++i)
+    {
+      command_msg_.position[i] = q_cmd[static_cast<Eigen::Index>(i)];
+    }
+    // Same size every cycle: the copy into the publisher's message reuses its buffers, no
+    // allocation; skipped (not blocking) if the publisher thread still holds the previous one.
+    command_msg_.header.stamp = now;
+    rt_command_publisher_->try_publish(command_msg_);
   }
 
   return controller_interface::return_type::OK;
