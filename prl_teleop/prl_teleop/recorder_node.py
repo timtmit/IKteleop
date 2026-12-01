@@ -7,7 +7,10 @@ mantis_follower), so datasets train the same way:
   observation = `<joint>.pos` from /joint_states + `gripper.pos` + one image per camera
   meta/intrinsics.json + meta/extrinsics.json beside the dataset
 One frame per primary-camera image. Buttons (left Joy): X = start / stop, Y = discard.
+Robot values are taken at the primary image's header.stamp (capture time, cameras in time_domain
+"global"), not at its arrival: images arrive ~0.2 s after capture.
 """
+import bisect
 import collections
 import json
 import os
@@ -28,6 +31,10 @@ from sensor_msgs.msg import CameraInfo, Image, Joy, JointState
 
 ROBOT_TYPE = "mantis_follower"
 CAM_STALE_S = 1.5  # a camera silent for longer refuses the episode start
+PAIR_WAIT_S = 0.2  # max wait (wall clock) for the secondaries of a primary before pairing what is there
+HIST_LEN = 8       # secondary images kept for pairing: must cover PAIR_WAIT_S + the lag at the camera rate
+STATE_HIST_S = 2.0  # robot state history: must cover the camera latency (~0.2 s) + PAIR_WAIT_S
+STATE_TOL_S = 0.1   # max gap between an image stamp and the robot samples around it
 
 
 def to_rgb(msg):
@@ -56,6 +63,41 @@ def to_depth(msg):
 
 def stamp_s(msg):
     return msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec
+
+
+def push(series, t, value):
+    """Append to a time-sorted (stamp, value) deque, dropping samples older than STATE_HIST_S
+    but always keeping one at or before the cutoff (so a held value is never lost)."""
+    if series and t < series[-1][0]:
+        series.clear()  # stamp went backwards (clock reset): restart the history
+    series.append((t, value))
+    while len(series) > 1 and series[1][0] <= t - STATE_HIST_S:
+        series.popleft()
+
+
+def value_at(series, t, interp=True):
+    """Value of a (stamp, value) series at t, or None when there is no sample close enough.
+
+    interp=True: linear interpolation between the samples around t (measured positions), within
+    STATE_TOL_S of a sample. interp=False: last value at or before t, however old (held command).
+    """
+    if not series:
+        return None
+    if t is None:
+        return series[-1][1]
+    i = bisect.bisect_right(series, t, key=lambda e: e[0])
+    if not interp:
+        return series[i - 1][1] if i else None
+    if i == 0:
+        t1, v1 = series[0]
+        return v1 if t1 - t <= STATE_TOL_S else None
+    t0, v0 = series[i - 1]
+    if i == len(series):
+        return v0 if t - t0 <= STATE_TOL_S else None
+    t1, v1 = series[i]
+    if t1 - t0 > 2 * STATE_TOL_S:  # hole in the stream: take the nearest side if close enough
+        return v0 if t - t0 <= STATE_TOL_S else v1 if t1 - t <= STATE_TOL_S else None
+    return v0 + (v1 - v0) * (t - t0) / (t1 - t0) if t1 > t0 else v1
 
 
 class RecorderNode(Node):
@@ -112,7 +154,8 @@ class RecorderNode(Node):
         if self.primary not in cams:
             raise ValueError(f"primary_cam {self.primary!r} not in cameras")
 
-        self.pos, self.cmd = {}, None
+        self.pos = collections.defaultdict(collections.deque)  # joint -> (stamp, position) history
+        self.cmd = collections.deque()                          # (stamp, arm command) history
         self.last_img, self.last_img_t, self.cam_info = {}, {}, {}
         self.voice_cmd = self._voice_cmd(str(p("voice_device"))) if p("voice") else None
         if p("voice") and not self.voice_cmd:
@@ -122,7 +165,8 @@ class RecorderNode(Node):
         self.save_thread = None
         self.hist = {}      # secondary camera -> last few images, to pair with the primary
         self.skew = {}      # secondary camera -> recent stamp offsets to the primary (s)
-        self.pending = None  # (primary image, robot values) waiting for its secondaries
+        self.pending = collections.deque()  # (primary image, arrival time) awaiting secondaries
+        self.stats = collections.Counter()  # per episode: "kept" + one count per skip reason
         self.t_first = self.t_last = None
         self.dataset, self.recording, self.frames = None, False, 0
         self._pressed = (False, False)
@@ -140,13 +184,20 @@ class RecorderNode(Node):
                                f"| X = start/stop, Y = discard")
 
     # --- inputs -----------------------------------------------------------------------------
+    def _msg_time(self, msg):
+        """header.stamp in s, or the reception time for an unstamped message."""
+        t = stamp_s(msg)
+        return t if t > 0.0 else 1e-9 * self.get_clock().now().nanoseconds
+
     def _on_joint_states(self, msg):
-        self.pos.update(zip(msg.name, msg.position))
+        t = self._msg_time(msg)
+        for name, pos in zip(msg.name, msg.position):
+            push(self.pos[name], t, float(pos))
 
     def _on_action(self, msg):
         cmd = dict(zip(msg.name, msg.position))
         if all(j in cmd for j in self.arm):
-            self.cmd = [cmd[j] for j in self.arm]
+            push(self.cmd, self._msg_time(msg), [float(cmd[j]) for j in self.arm])
 
     def _on_buttons(self, msg):
         pressed = tuple(i < len(msg.buttons) and bool(msg.buttons[i]) for i in self._buttons)
@@ -160,21 +211,50 @@ class RecorderNode(Node):
         self.last_img[key] = msg
         self.last_img_t[key] = time.monotonic()
         if key != self.primary:
-            self.hist.setdefault(key, collections.deque(maxlen=4)).append(msg)
+            self.hist.setdefault(key, collections.deque(maxlen=HIST_LEN)).append(msg)
         elif self.recording:
-            # Depth lags colour (~24 ms): commit the previous primary now that its secondaries are in.
-            if self.pending is not None:
-                self._commit(*self.pending)
-            self.pending = (msg, self._robot_values())
+            self.pending.append((msg, time.monotonic()))
+        if self.recording:
+            self._flush()
+
+    def _target(self, key, ps):
+        """Expected stamp of `key`'s image for a primary stamped `ps` (learnt constant lag)."""
+        est = self.skew.get(key)
+        return ps + (float(np.median(est)) if est and len(est) >= 5 else 0.0)
+
+    def _secondaries_in(self, ps):
+        """True once every secondary has an image at or past its target: later ones can only be farther."""
+        for key in self.cam_topics:
+            if key == self.primary:
+                continue
+            h = self.hist.get(key)
+            if not h or stamp_s(h[-1]) < self._target(key, ps):
+                return False
+        return True
+
+    def _flush(self, force=False):
+        """Commit pending primaries in order, each once its secondaries are in or after PAIR_WAIT_S."""
+        now = time.monotonic()
+        while self.pending:
+            msg, t_arr = self.pending[0]
+            if not (force or now - t_arr > PAIR_WAIT_S or self._secondaries_in(stamp_s(msg))):
+                return
+            self.pending.popleft()
+            self._commit(msg)
 
     # --- dataset ----------------------------------------------------------------------------
-    def _robot_values(self):
-        """(action, observation) dicts in the lerobot naming, or None while joint states are incomplete."""
-        if not all(j in self.pos for j in self.arm):
+    def _robot_values(self, t=None):
+        """(action, observation) dicts in the lerobot naming at time t (None = latest samples), or None
+        when the joint states do not cover t.
+
+        observation: measured positions interpolated at t; action: last command sent at or before t."""
+        meas = [value_at(self.pos.get(j), t) for j in self.arm]
+        if any(m is None for m in meas):
             return None
-        meas = [float(self.pos[j]) for j in self.arm]
-        cmd = self.cmd if self.cmd is not None else meas
-        grip = float(self.pos.get(self.gripper, self.grip_open)) if self.gripper else self.grip_open
+        cmd = value_at(self.cmd, t, interp=False) or meas  # no command yet: hold the measured position
+        grip = value_at(self.pos.get(self.gripper), t) if self.gripper in self.pos else self.grip_open
+        if grip is None:
+            return None
         grip_cmd = self.grip_close if grip < self.grip_closed_below else self.grip_open
         act = {**{f"{j}.pos": float(c) for j, c in zip(self.feat, cmd)}, "gripper.pos": grip_cmd}
         obs = {**{f"{j}.pos": m for j, m in zip(self.feat, meas)}, "gripper.pos": grip}
@@ -242,22 +322,34 @@ class RecorderNode(Node):
             json.dump({"source": self.extrinsics_file, "frame": "robot base (as configured in the fixed-cameras file)",
                        "cameras": ext}, f, indent=2)
 
-    def _commit(self, primary_msg, values):
-        """Pair a primary image with the nearest-in-time image of every secondary and add the frame."""
+    def _commit(self, primary_msg):
+        """Pair a primary image with the nearest-in-time image of every secondary and the robot state
+        at its stamp, and add the frame."""
         build_dataset_frame = self.lr["build_dataset_frame"]
-        if values is None:
-            self.get_logger().warn("frame skipped: joint states incomplete", throttle_duration_sec=2.0)
-            return
         ps = stamp_s(primary_msg)
+        values = self._robot_values(ps)
+        if values is None:
+            self.stats["no joint states at the image stamp"] += 1
+            newest = max((s[-1][0] for s in self.pos.values() if s), default=None)
+            self.get_logger().warn(
+                "frame skipped: no joint states within "
+                f"{STATE_TOL_S}s of the image stamp (newest joint state "
+                f"{'none' if newest is None else f'{1e3 * (newest - ps):+.0f} ms'}; cameras in time_domain global?)",
+                throttle_duration_sec=2.0)
+            return
         imgs, offsets = {self.primary: self._image(self.primary, primary_msg)}, {}
         for key in self.cam_topics:
             if key == self.primary:
                 continue
-            est = self.skew.get(key)
-            target = ps + (float(np.median(est)) if est and len(est) >= 5 else 0.0)  # learnt constant lag
+            target = self._target(key, ps)
             best = min(self.hist.get(key, ()), key=lambda m: abs(stamp_s(m) - target), default=None)
             if best is None or abs(stamp_s(best) - target) > self.pair_tol:
-                self.get_logger().warn(f"frame skipped: no {key} image within {self.pair_tol}s of the primary",
+                self.stats[f"no {key}" if best is None else f"{key} off by >{self.pair_tol}s"] += 1
+                # nearest ~ +-1 period (67 ms at 15 fps): that image was lost; newest < 0: it came too late
+                why = "none received" if best is None else (
+                    f"nearest {1e3 * (stamp_s(best) - target):+.0f} ms, "
+                    f"newest {1e3 * (stamp_s(self.hist[key][-1]) - target):+.0f} ms")
+                self.get_logger().warn(f"frame skipped: no {key} image within {self.pair_tol}s of the primary ({why})",
                                        throttle_duration_sec=2.0)
                 return
             imgs[key], offsets[key] = self._image(key, best), stamp_s(best) - ps
@@ -269,6 +361,7 @@ class RecorderNode(Node):
                  "task": self.task}
         self.dataset.add_frame(frame)
         self.frames += 1
+        self.stats["kept"] += 1
         self.t_last = time.monotonic()
         self.t_first = self.t_first or self.t_last
 
@@ -293,16 +386,17 @@ class RecorderNode(Node):
                 self.get_logger().error(f"EPISODE not started: dataset open failed ({exc})")
                 self.dataset = None
                 return
-        self.frames, self.recording, self.pending = 0, True, None
+        self.frames, self.recording = 0, True
+        self.pending.clear()
+        self.stats.clear()
         self.t_first = self.t_last = None
         self.get_logger().info(f"EPISODE {self.dataset.meta.total_episodes} RECORDING (task {self.task!r})")
         self.say(f"Recording episode {self.dataset.meta.total_episodes}")
 
     def stop(self):
         self.recording = False
-        if self.pending is not None:
-            self._commit(*self.pending)
-            self.pending = None
+        self._flush(force=True)
+        self._log_stats()
         if self.frames >= 2 and self.t_last > self.t_first:
             real = (self.frames - 1) / (self.t_last - self.t_first)
             if abs(real - self.fps) > 0.1 * self.fps:
@@ -333,10 +427,22 @@ class RecorderNode(Node):
         if not self.recording:
             self.get_logger().warn("discard ignored: no episode recording")
             return
-        self.recording, self.pending = False, None
+        self.recording = False
+        self.pending.clear()
+        self._log_stats()
         self.dataset.clear_episode_buffer()
         self.get_logger().warn(f"EPISODE DISCARDED by the user ({self.frames} frames)")
         self.say("Episode discarded")
+
+    def _log_stats(self):
+        kept = self.stats["kept"]
+        skips = {k: n for k, n in self.stats.items() if k != "kept"}
+        total = kept + sum(skips.values())
+        if not skips:
+            self.get_logger().info(f"frames: {kept}/{total} kept")
+            return
+        detail = ", ".join(f"{k}: {n}" for k, n in sorted(skips.items(), key=lambda kv: -kv[1]))
+        self.get_logger().warn(f"frames: {kept}/{total} kept ({100.0 * kept / total:.0f}%), skipped -> {detail}")
 
     @staticmethod
     def _voice_cmd(device):
