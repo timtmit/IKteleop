@@ -1,0 +1,32 @@
+# prl_teleop teleop_node. Loaded automatically; override with
+#   ros2 run prl_teleop teleop_node --ros-args --params-file my.yaml  (or -p name:=value)
+# Tuned constants (IK gains, rates, buttons, gripper widths) are at the top of teleop_node.py.
+/**:
+  ros__parameters:
+    arm_names: ["left"]          # e.g. ["left", "right"]; gripper action = /<arm>_gripper_controller/gripper_cmd
+    ee_frame:
+      left: left_tool0
+    # Left arm (the one with the WSG-50) driven by the RIGHT Quest controller.
+    target_topic:
+      left: /oculus_broadcaster/right/pose
+    joy_topic:
+      left: /oculus_broadcaster/right/joy   # grip = dead-man, trigger = gripper, B = scale up, A = scale down (tracking) / hold = return home (not tracking)
+    quest_gripper: true          # false: the Quest trigger does not drive the gripper (another node does)
+
+    joint_states_topic: /joint_states
+    output_topic: /controller/target
+    robot_description_topic: /robot_description
+    robot_description_semantic_topic: /robot_srdf_description
+    collision_avoidance: true
+
+    # Quest -> robot axes, row-major (re-run calibrate_axes if the Quest origin is recentered).
+    align_matrix: [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] #[0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    position_scale: 1.0           # stepped live with A/B
+    rotation_scale: 1.5
+
+    # One Euro filter on the controller pose, live-tunable (ros2 param set).
+    # Jitter at rest -> lower min_cutoff. Lag on fast moves -> raise beta.
+    filter_min_cutoff: 1.0        # Hz
+    filter_beta_pos: 20.0         # Hz per m/s
+    filter_beta_rot: 5.0          # Hz per rad/s
+    filter_d_cutoff: 1.0          # Hz

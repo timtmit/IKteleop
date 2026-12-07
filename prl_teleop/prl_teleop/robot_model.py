@@ -78,12 +78,22 @@ class RobotModel:
             root = next(j for j in chain if self.model.parents[j] not in chain)
             bases.append(self.model.frames[self.model.getFrameId(self.model.names[root], pin.FrameType.JOINT)].parentFrame)
 
+        def carried_by(joint: int) -> set[int]:
+            # Arms whose chain is an ancestor of `joint`: links past the end-effector (gripper fingers on
+            # their own joints) move with the arm too.
+            arms = set()
+            while joint > 0:
+                arms |= {i for i, c in enumerate(chains) if joint in c}
+                joint = self.model.parents[joint]
+            return arms
+
         def arms_of(obj) -> set[int]:
-            return {i for i, c in enumerate(chains) if obj.parentJoint in c or obj.parentFrame == bases[i]}
+            return carried_by(obj.parentJoint) | {i for i in range(len(chains)) if obj.parentFrame == bases[i]}
 
         def keep(cp) -> bool:
             a, b = geom.geometryObjects[cp.first], geom.geometryObjects[cp.second]
-            return (a.parentJoint in moving or b.parentJoint in moving) and not (arms_of(a) & arms_of(b))
+            moved = carried_by(a.parentJoint) or carried_by(b.parentJoint)
+            return bool(moved) and not (arms_of(a) & arms_of(b))
 
         pairs = [cp for cp in geom.collisionPairs if keep(cp)]
         geom.removeAllCollisionPairs()
@@ -125,6 +135,22 @@ class RobotModel:
             if j.nq == 1:  # only 1-DoF joints are addressable by name this way
                 idx[self.model.names[i]] = pick(j)
         return idx
+
+    def arm_q_indices(self, arm: str) -> np.ndarray:
+        """Configuration indices of the 1-DoF joints from the base to `arm`'s end-effector frame."""
+        idx, j = [], self.model.frames[self.ee_frame_ids[arm]].parentJoint
+        while j > 0:
+            if self.model.joints[j].nq == 1:
+                idx.append(self.model.joints[j].idx_q)
+            j = self.model.parents[j]
+        return np.array(sorted(idx), dtype=int)
+
+    def min_collision_distance(self, q: np.ndarray) -> float:
+        """Smallest distance between the pairs of the collision model (inf without one)."""
+        if self.collision_model is None or not self.collision_model.collisionPairs:
+            return float("inf")
+        pin.computeDistances(self.model, self.data, self.collision_model, self.collision_data, q)
+        return min(r.min_distance for r in self.collision_data.distanceResults)
 
     def idx_q(self, joint_name: str) -> int:
         return self._idx_q[joint_name]

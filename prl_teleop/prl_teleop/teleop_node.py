@@ -1,150 +1,121 @@
 from __future__ import annotations
 
-import pinocchio as pin
-import rclpy
-import numpy as np
-from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+import os
+import sys
 import time
 
-from sensor_msgs.msg import JointState, Joy
+import numpy as np
+import pinocchio as pin
+import rclpy
+from ament_index_python.packages import get_package_share_directory
+from control_msgs.action import GripperCommand
 from geometry_msgs.msg import PoseStamped
 from rcl_interfaces.msg import SetParametersResult
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import JointState, Joy
 from std_msgs.msg import String
 
 from .anchor_manager import AnchorManager
 from .pink_solver import PinkIKSolver
-from .robot_model import RobotModel
 from .pose_target import OneEuroPoseFilter, PoseTarget
+from .robot_model import RobotModel
+
+# Tuned values. Setup-dependent ones (topics, frames, scales, filter gains) are in config/teleop.yaml.
+RATE_HZ = 50.0
+TARGET_TIMEOUT = 0.2      # s, older pose / Joy = stale (dead-man counts as released)
+RESYNC_THRESHOLD = 0.3    # rad, max |q_ik - q_measured| before re-sync
+IK_GAIN = 1.0             # fraction of ee error closed per tick (smoothing is done by the One Euro filter)
+IK_DAMPING = 1e-2
+MAX_JOINT_VELOCITY = 1.57  # rad/s, <= controller rate limit (2.0 rad/s)
+COLLISION_MARGIN = 0.01   # m
+
+# Quest Joy buttons (oculus_broadcaster): 0 = A/X, 1 = B/Y, 3 = index trigger, 4 = grip.
+DEADMAN_BUTTON = 4
+GRIPPER_BUTTON = 3        # fallback when the Joy has no axes: hold = close, release = open
+# Proportional gripper: the analog index trigger (Joy axis, 0 released .. 1 pressed) sets the finger opening,
+# OPEN at 0 and CLOSED at 1. With the WSG script mode, pressing on after the contact raises the clamping force.
+GRIPPER_AXIS = 2
+GRIPPER_TRIGGER_DEADZONE = 0.05  # trigger below this = fully open, above 1 - this = fully closed
+GRIPPER_RATE = 50.0       # Hz, max rate of gripper goals (the driver streams the target to the gripper at 50 Hz)
+GRIPPER_DEADBAND = 0.0005 # m, new goal only when the width moved more than this (= gripper script deadband;
+                          # 2 mm made visible steps, and 3.5 N force steps once on a part)
+GRIPPER_FILTER_TAU = 0.04 # s, low-pass on the trigger: removes the jitter of the analog axis (adds ~40 ms lag)
+GRIPPER_HYSTERESIS = 0.025  # trigger units (~2.7 mm of width): the command only follows the trigger once it moved
+                            # more than this from the held value (backlash): small finger tremor is ignored,
+                            # deliberate moves are followed with this lag. Raise it if holding still is still hard.
+SCALE_DOWN_BUTTON = 0     # while tracking only: released dead-man, the same button is HOME_BUTTON
+SCALE_UP_BUTTON = 1
+SCALE_STEP = 0.25
+SCALE_MAX = 2.0
+
+# Return to home: the arm joint configuration measured when the node started. Hold HOME_BUTTON with the dead-man
+# released: the arm joints move there in a straight line in joint space (hold-to-run: release = stop where it is).
+HOME_BUTTON = 0
+HOME_SPEED = 0.5          # rad/s, max speed of the farthest joint
+HOME_ACCEL = 1.0          # rad/s^2, start/stop ramp
+HOME_TOLERANCE = 1e-3     # rad, home reached
+
+GRIPPER_OPEN = 0.11       # m, WSG-50 width
+GRIPPER_CLOSED = 0.0
+
+_FILTER_ATTRS = {
+    "filter_min_cutoff": "min_cutoff",
+    "filter_beta_pos": "beta_pos",
+    "filter_beta_rot": "beta_rot",
+    "filter_d_cutoff": "d_cutoff",
+}
+
 
 class PrlTeleopNode(Node):
     def __init__(self):
-        super().__init__("prl_teleop_node")
+        # All parameters come from config/teleop.yaml (loaded by main()).
+        super().__init__("prl_teleop_node", automatically_declare_parameters_from_overrides=True)
+        p = lambda n: self.get_parameter(n).value  # noqa: E731
 
-        self.declare_parameter("arm_names", ["arm"])  # e.g. ["left", "right"] for a bimanual setup
-        self.declare_parameter("rate_hz", 50.0)
-        self.declare_parameter("joint_states_topic", "/joint_states")
-        self.declare_parameter("output_topic", "/controller/target")
-        self.declare_parameter("target_timeout", 0.2)
-        # Model is pulled live off this topic instead of a file on disk, so it always matches
-        # whatever robot_state_publisher is actually running.
-        self.declare_parameter("robot_description_topic", "/robot_description")
-        # IK collision avoidance (Pink self-collision barrier on a primitive model built from URDF + SRDF).
-        # The C++ controller's mesh check stays the safety net; this makes the arm slide along obstacles.
-        # shortcut: joints without an ee task (e.g. the other arm) stay where they were at the last sync in the
-        # IK model, so the barrier avoids that pose, not the live one; feed q_measured into them if both arms move.
-        self.declare_parameter("robot_description_semantic_topic", "/robot_srdf_description")
-        self.declare_parameter("collision_avoidance", True)
-        self.declare_parameter("collision_margin", 0.01)  # m, clearance kept around the fitted shapes
-        # Max |q_ik - q_measured| (rad) before the IK is re-synced to the robot and the clutch re-anchored.
-        self.declare_parameter("resync_threshold", 0.3)
-        # Fraction of the end-effector error the IK closes per tick (1 = jump to target).
-        # < 1 low-passes the Quest tracking noise: time constant ~ dt / ik_gain (0.3 @ 50 Hz ~ 70 ms).
-        self.declare_parameter("ik_gain", 1.0)  # the One Euro filter below does the smoothing
-        # Joint speed cap (rad/s) for the IK, 1.57 = 50% of the UR5 URDF limit (pi). Keep it <= the
-        # controller's rate limit (max_delta_per_joint * update_rate, 2.0 rad/s at 0.016 * 125 Hz): the IK
-        # then never outruns the robot, so fast hand moves slow the robot down instead of triggering a re-sync.
-        self.declare_parameter("max_joint_velocity", 1.57)
-        # Damped least squares: higher = calmer near singularities, slightly less accurate everywhere.
-        self.declare_parameter("ik_damping", 1e-2)
-        # One Euro filter on the controller pose: cutoff = min_cutoff + beta * hand speed.
-        # Jitter at rest -> lower min_cutoff. Lag on fast moves -> raise beta.
-        self.declare_parameter("pose_filter", True)
-        self.declare_parameter("filter_min_cutoff", 1.0)  # Hz
-        self.declare_parameter("filter_beta_pos", 20.0)  # Hz per m/s
-        self.declare_parameter("filter_beta_rot", 5.0)  # Hz per rad/s
-        self.declare_parameter("filter_d_cutoff", 1.0)  # Hz, smoothing of the speed estimate (higher = opens faster, noisier)
-        # Dead-man: tracking only while this Joy button is held (4 = grip in oculus_broadcaster, 3 = index trigger).
-        self.declare_parameter("deadman_button", 4)
-        # Translation scale stepped live from the controller (right Joy: 0 = A, 1 = B); rotation scale follows
-        # in proportion (rotation_scale / position_scale ratio kept).
-        self.declare_parameter("scale_down_button", 0)
-        self.declare_parameter("scale_up_button", 1)
-        self.declare_parameter("scale_step", 0.25)
-        self.declare_parameter("scale_max", 2.0)  # min is one step
-
-        arm_names = list(self.get_parameter("arm_names").value)
-        self._dt = 1.0 / float(self.get_parameter("rate_hz").value)
-        self._target_timeout = float(self.get_parameter("target_timeout").value)
-        self._resync_threshold = float(self.get_parameter("resync_threshold").value)
-        self._ik_gain = float(self.get_parameter("ik_gain").value)
-        self._max_joint_velocity = float(self.get_parameter("max_joint_velocity").value)
-        self._ik_damping = float(self.get_parameter("ik_damping").value)
-        self._collision_avoidance = bool(self.get_parameter("collision_avoidance").value)
-        self._collision_margin = float(self.get_parameter("collision_margin").value)
-        if not self._collision_margin >= 0.0:
-            raise ValueError(f"collision_margin must be >= 0, got {self._collision_margin}")
+        self._arm_names = list(p("arm_names"))
+        self._ee_frames = {arm: str(p(f"ee_frame.{arm}")) for arm in self._arm_names}
+        self._collision_avoidance = bool(p("collision_avoidance"))
+        self._quest_gripper = bool(p("quest_gripper"))  # false: the gripper is driven by another node
         self._urdf_xml: str | None = None
         self._srdf_xml: str | None = None
-        if not self._ik_damping >= 0.0:
-            raise ValueError(f"ik_damping must be >= 0, got {self._ik_damping}")
-        if not self._max_joint_velocity > 0.0:
-            raise ValueError(f"max_joint_velocity must be > 0, got {self._max_joint_velocity}")
-        if not 0.0 < self._ik_gain <= 1.0:
-            raise ValueError(f"ik_gain must be in (0, 1], got {self._ik_gain}")
         self._q_measured = None
-        self._deadman_button = int(self.get_parameter("deadman_button").value)
-        self._scale_buttons = (int(self.get_parameter("scale_down_button").value), int(self.get_parameter("scale_up_button").value))
-        self._scale_step = float(self.get_parameter("scale_step").value)
-        self._scale_max = float(self.get_parameter("scale_max").value)
-        if not 0.0 < self._scale_step <= self._scale_max:
-            raise ValueError(f"need 0 < scale_step <= scale_max, got {self._scale_step}, {self._scale_max}")
-
-        # Per-arm params declared once arm_names is known: ee_frame.<arm> (required),
-        # target_topic.<arm> (PoseStamped) and joy_topic.<arm> (Joy).
-        ee_frames: dict[str, str] = {}
-        target_topics: dict[str, str] = {}
-        joy_topics: dict[str, str] = {}
-        for arm in arm_names:
-            self.declare_parameter(f"ee_frame.{arm}", "")
-            self.declare_parameter(f"target_topic.{arm}", f"/teleop/target_pose/{arm}")
-            self.declare_parameter(f"joy_topic.{arm}", f"/teleop/joy/{arm}")
-            joy_topics[arm] = str(self.get_parameter(f"joy_topic.{arm}").value)
-            frame = str(self.get_parameter(f"ee_frame.{arm}").value)
-            if not frame:
-                raise ValueError(f"param 'ee_frame.{arm}' is required")
-            ee_frames[arm] = frame
-            target_topics[arm] = str(self.get_parameter(f"target_topic.{arm}").value)
-
-        self._arm_names = arm_names
-        self._ee_frames = ee_frames
 
         self.robot: RobotModel | None = None
         self.solver: PinkIKSolver | None = None
         self._synced = False
 
         def make_filter():
-            if not bool(self.get_parameter("pose_filter").value):
-                return None
-            return OneEuroPoseFilter(
-                float(self.get_parameter("filter_min_cutoff").value),
-                float(self.get_parameter("filter_beta_pos").value),
-                float(self.get_parameter("filter_beta_rot").value),
-                float(self.get_parameter("filter_d_cutoff").value),
-            )
+            return OneEuroPoseFilter(*(float(p(n)) for n in _FILTER_ATTRS))
 
-        self.targets: dict[str, PoseTarget] = {arm: PoseTarget(make_filter()) for arm in arm_names}
-        self._deadman_stamp: dict[str, float] = {arm: float("-inf") for arm in arm_names}  # last "held" Joy
-        self._scale_pressed: dict[str, tuple[bool, bool]] = {arm: (False, False) for arm in arm_names}
-        self.add_on_set_parameters_callback(self._on_set_filter_params)  # live tuning: ros2 param set
-        
-        # Quest -> robot axes, row-major: d_robot = align_matrix @ d_quest.
-        # Default (calibrate_axes, snapped to the nearest Quest axes): x_robot = -z_quest,
-        # y_robot = -x_quest, z_robot = +y_quest. Re-run calibrate_axes if the Quest origin is recentered.
-        self.declare_parameter("align_matrix", [0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
-        self.declare_parameter("position_scale", 1.0)  # robot displacement = scale * hand displacement
-        self.declare_parameter("rotation_scale", 1.5)  # robot rotation angle = scale * hand rotation angle
-        align = np.array(self.get_parameter("align_matrix").value, dtype=float).reshape(3, 3)
-        if not np.allclose(align @ align.T, np.eye(3), atol=1e-6):
-            raise ValueError(f"align_matrix must be orthonormal (a signed axis permutation), got\n{align}")
-        position_scale = float(self.get_parameter("position_scale").value)
-        rotation_scale = float(self.get_parameter("rotation_scale").value)
-        if not position_scale > 0.0:
-            raise ValueError(f"position_scale must be > 0, got {position_scale}")
+        self.targets = {arm: PoseTarget(make_filter()) for arm in self._arm_names}
+        self._deadman_stamp = {arm: float("-inf") for arm in self._arm_names}  # last "held" Joy
+        self._scale_pressed = {arm: (False, False) for arm in self._arm_names}
+        self._home_stamp = {arm: float("-inf") for arm in self._arm_names}  # last Joy with HOME_BUTTON held
+        self._home_down = {arm: False for arm in self._arm_names}  # HOME_BUTTON held in the latest Joy
+        self._home_q: np.ndarray | None = None  # measured configuration at the first sync
+        self._home_speed = 0.0                  # current homing speed (ramp)
+        self._homing = False
+        self._gripper_pressed = {arm: False for arm in self._arm_names}
+        self._gripper_trigger: dict[str, float | None] = {arm: None for arm in self._arm_names}  # latest axis
+        self._gripper_filtered: dict[str, tuple[float, float] | None] = {arm: None for arm in self._arm_names}  # (value, time)
+        self._gripper_held: dict[str, float | None] = {arm: None for arm in self._arm_names}  # after hysteresis
+        self._gripper_sent: dict[str, tuple[float, float]] = {arm: (float("nan"), float("-inf")) for arm in self._arm_names}
+        self._gripper_clients = {
+            arm: ActionClient(self, GripperCommand, f"/{arm}_gripper_controller/gripper_cmd")
+            for arm in self._arm_names
+        }
+        self.add_on_set_parameters_callback(self._on_set_filter_params)  # ros2 param set filter_* live
+
+        # Quest -> robot axes, row-major: d_robot = align_matrix @ d_quest (see calibrate_axes).
+        align = np.array(p("align_matrix"), dtype=float).reshape(3, 3)
+        position_scale = float(p("position_scale"))
+        rotation_scale = float(p("rotation_scale"))
         self._rot_per_pos = rotation_scale / position_scale
-        self.clutches: dict[str, AnchorManager] = {
+        self.clutches = {
             arm: AnchorManager(position_scale=position_scale, align_matrix=align, rotation_scale=rotation_scale)
-            for arm in arm_names
+            for arm in self._arm_names
         }
 
         qos_fast = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
@@ -156,43 +127,32 @@ class PrlTeleopNode(Node):
             history=HistoryPolicy.KEEP_LAST,
         )
 
-        robot_description_topic = str(self.get_parameter("robot_description_topic").value)
-        self.robot_description_sub = self.create_subscription(String, robot_description_topic, self._on_robot_description, qos_latched)
+        self.create_subscription(String, p("robot_description_topic"), self._on_robot_description, qos_latched)
         if self._collision_avoidance:
-            srdf_topic = str(self.get_parameter("robot_description_semantic_topic").value)
-            self.robot_description_semantic_sub = self.create_subscription(
-                String, srdf_topic, self._on_robot_description_semantic, qos_latched
-            )
-
-        for arm, topic in target_topics.items():
             self.create_subscription(
-                PoseStamped, topic, lambda msg, arm=arm: self._on_target_pose(arm, msg), qos_fast
+                String, p("robot_description_semantic_topic"), self._on_robot_description_semantic, qos_latched
             )
-        for arm, topic in joy_topics.items():
-            self.create_subscription(Joy, topic, lambda msg, arm=arm: self._on_joy(arm, msg), qos_fast)
-        self.create_subscription(
-            JointState, str(self.get_parameter("joint_states_topic").value), self._on_joint_states, qos_js
-        )
-        self._pub = self.create_publisher(JointState, str(self.get_parameter("output_topic").value), 10)
+        for arm in self._arm_names:
+            self.create_subscription(
+                PoseStamped, p(f"target_topic.{arm}"), lambda msg, arm=arm: self._on_target_pose(arm, msg), qos_fast
+            )
+            self.create_subscription(Joy, p(f"joy_topic.{arm}"), lambda msg, arm=arm: self._on_joy(arm, msg), qos_fast)
+        self.create_subscription(JointState, p("joint_states_topic"), self._on_joint_states, qos_js)
+        self._pub = self.create_publisher(JointState, p("output_topic"), 10)
 
-        self.create_timer(self._dt, self._tick)
-        self.get_logger().info(
-            f"pink_ik_node up ({arm_names}), waiting for URDF on '{robot_description_topic}'..."
-        )
+        self.create_timer(1.0 / RATE_HZ, self._tick)
+        self.get_logger().info(f"teleop up ({self._arm_names}), waiting for URDF...")
 
     def _on_robot_description(self, msg: String) -> None:
         if self.robot is not None:
             return
         self._urdf_xml = msg.data
         self.robot = RobotModel(msg.data, self._ee_frames)
-        # Read by PinkIKSolver (velocity cap) when it is built, so cap it before.
-        self.robot.model.velocityLimit = np.minimum(self.robot.model.velocityLimit, self._max_joint_velocity)
-        self.solver = PinkIKSolver(self.robot, gain=self._ik_gain, damping=self._ik_damping)
+        # Must be capped before PinkIKSolver reads it.
+        self.robot.model.velocityLimit = np.minimum(self.robot.model.velocityLimit, MAX_JOINT_VELOCITY)
+        self.solver = PinkIKSolver(self.robot, gain=IK_GAIN, damping=IK_DAMPING)
         self._synced = False
-        self.get_logger().info(
-            f"model built ({self._arm_names}, {len(self.robot.joint_names)} joints) - "
-            "waiting for a full /joint_states to sync..."
-        )
+        self.get_logger().info(f"model built ({len(self.robot.joint_names)} joints), waiting for /joint_states...")
         if self._collision_avoidance and self._srdf_xml is None:
             self.get_logger().warn("no SRDF yet: IK runs WITHOUT collision avoidance until one is received")
         self._enable_collision_avoidance()
@@ -206,79 +166,111 @@ class PrlTeleopNode(Node):
     def _enable_collision_avoidance(self) -> None:
         if self.solver is None or self._srdf_xml is None or self.solver.barriers:
             return
-        disabled = self.robot.build_collision_model(self._urdf_xml, self._srdf_xml, self._collision_margin)
-        self.solver.enable_collision_avoidance(self._collision_margin)
+        disabled = self.robot.build_collision_model(self._urdf_xml, self._srdf_xml, COLLISION_MARGIN)
+        self.solver.enable_collision_avoidance(COLLISION_MARGIN)
         self.get_logger().info(
             f"IK collision avoidance on: {len(self.robot.collision_model.collisionPairs)} pairs, "
-            f"margin {self._collision_margin:.3f} m; disabled as always within margin: {disabled}"
+            f"disabled (always within margin): {disabled}"
         )
 
     def _on_target_pose(self, arm: str, msg: PoseStamped) -> None:
         if not self.targets[arm].set_pose(msg.pose):
-            self.get_logger().warn(
-                f"{arm}: invalid controller orientation (not tracked?), pose ignored",
-                throttle_duration_sec=1.0,
-            )
+            self.get_logger().warn(f"{arm}: invalid controller orientation, pose ignored", throttle_duration_sec=1.0)
 
     def _on_joy(self, arm: str, msg: Joy) -> None:
-        b = self._deadman_button
-        if b < len(msg.buttons) and msg.buttons[b]:
-            self._deadman_stamp[arm] = time.monotonic()
+        def down(i: int) -> bool:
+            return i < len(msg.buttons) and bool(msg.buttons[i])
 
-        pressed = tuple(i < len(msg.buttons) and bool(msg.buttons[i]) for i in self._scale_buttons)
+        deadman = down(DEADMAN_BUTTON)
+        if deadman:
+            self._deadman_stamp[arm] = time.monotonic()
+        self._home_down[arm] = down(HOME_BUTTON) and not deadman  # released = stop at once
+        if self._home_down[arm]:
+            self._home_stamp[arm] = time.monotonic()
+
+        # Scale: rising edges only, one step per press. Scale down only while tracking (else: home).
+        pressed = (down(SCALE_DOWN_BUTTON) and deadman, down(SCALE_UP_BUTTON))
         was = self._scale_pressed[arm]
         self._scale_pressed[arm] = pressed
-        step = (pressed[1] and not was[1]) - (pressed[0] and not was[0])  # rising edges only: one step per press
+        step = (pressed[1] and not was[1]) - (pressed[0] and not was[0])
         if step:
             tracker = self.clutches[arm]
             old = tracker.position_scale
-            new = float(np.clip(round((old + step * self._scale_step) / self._scale_step) * self._scale_step,
-                                self._scale_step, self._scale_max))
+            new = float(np.clip(round((old + step * SCALE_STEP) / SCALE_STEP) * SCALE_STEP, SCALE_STEP, SCALE_MAX))
             rot = new * self._rot_per_pos
             if new != old:
                 tracker.set_scales(new, rot, self.targets[arm].get()[0])
             self.get_logger().info(f"{arm}: position_scale = {new:.2f}, rotation_scale = {rot:.2f}")
 
-    def _deadman_held(self, arm: str) -> bool:
-        # Held only if a recent Joy says so: a dead broadcaster/topic counts as released.
-        return time.monotonic() - self._deadman_stamp[arm] <= self._target_timeout
+        if not self._quest_gripper:
+            pass
+        elif GRIPPER_AXIS < len(msg.axes):
+            self._gripper_trigger[arm] = float(msg.axes[GRIPPER_AXIS])  # sent from _tick, rate limited
+        else:
+            g = down(GRIPPER_BUTTON)
+            if g != self._gripper_pressed[arm]:
+                self._gripper_pressed[arm] = g
+                self._send_gripper(arm, GRIPPER_CLOSED if g else GRIPPER_OPEN)
 
-    _FILTER_ATTRS = {
-        "filter_min_cutoff": "min_cutoff",
-        "filter_beta_pos": "beta_pos",
-        "filter_beta_rot": "beta_rot",
-        "filter_d_cutoff": "d_cutoff",
-    }
+    def _update_gripper(self, arm: str) -> None:
+        """Analog trigger -> finger opening, sent at most GRIPPER_RATE and only when it moved."""
+        trigger = self._gripper_trigger[arm]
+        if trigger is None:
+            return
+        now = time.monotonic()
+        filtered = self._gripper_filtered[arm]
+        if filtered is None:
+            value = trigger
+        else:
+            alpha = 1.0 - np.exp(-(now - filtered[1]) / GRIPPER_FILTER_TAU)
+            value = filtered[0] + alpha * (trigger - filtered[0])
+        self._gripper_filtered[arm] = (value, now)
+        held = self._gripper_held[arm]
+        held = value if held is None else float(np.clip(held, value - GRIPPER_HYSTERESIS, value + GRIPPER_HYSTERESIS))
+        self._gripper_held[arm] = held
+        t = (held - GRIPPER_TRIGGER_DEADZONE) / (1.0 - 2.0 * GRIPPER_TRIGGER_DEADZONE)
+        width = GRIPPER_OPEN + (GRIPPER_CLOSED - GRIPPER_OPEN) * float(np.clip(t, 0.0, 1.0))
+        last_width, last_time = self._gripper_sent[arm]
+        if now - last_time < 0.9 / GRIPPER_RATE:  # 0.9: tick jitter must not skip every other 50 Hz tick
+            return
+        if not np.isnan(last_width) and abs(width - last_width) < GRIPPER_DEADBAND:
+            return
+        if self._send_gripper(arm, width):
+            self._gripper_sent[arm] = (width, now)
+
+    def _send_gripper(self, arm: str, width: float) -> bool:
+        client = self._gripper_clients[arm]
+        if not client.server_is_ready():
+            self.get_logger().warn(f"{arm}: gripper action server not available", throttle_duration_sec=2.0)
+            return False
+        goal = GripperCommand.Goal()
+        goal.command.position = float(width)
+        client.send_goal_async(goal)  # a new goal preempts the previous one
+        self.get_logger().debug(f"{arm}: gripper -> {width * 1000:.1f} mm")
+        return True
+
+    def _deadman_held(self, arm: str) -> bool:
+        # A dead broadcaster/topic counts as released.
+        return time.monotonic() - self._deadman_stamp[arm] <= TARGET_TIMEOUT
 
     def _on_set_filter_params(self, params) -> SetParametersResult:
-        """Apply filter gains live to the running filters."""
-        updates = {}
-        for p in params:
-            if p.name not in self._FILTER_ATTRS:
-                continue
-            value = float(p.value)
-            if not np.isfinite(value) or value < 0.0 or (p.name.endswith("cutoff") and value == 0.0):
-                return SetParametersResult(successful=False, reason=f"{p.name} must be finite and > 0 (beta >= 0)")
-            updates[self._FILTER_ATTRS[p.name]] = value
+        updates = {_FILTER_ATTRS[q.name]: float(q.value) for q in params if q.name in _FILTER_ATTRS}
         for target in self.targets.values():
-            if target._filter is not None:
-                for attr, value in updates.items():
-                    setattr(target._filter, attr, value)
+            for attr, value in updates.items():
+                setattr(target._filter, attr, value)
         if updates:
             self.get_logger().info(f"filter updated: {updates}")
         return SetParametersResult(successful=True)
 
     def _on_joint_states(self, msg: JointState) -> None:
-        """Keeps the latest measured configuration; the first full one syncs the IK to the real robot."""
+        """Keeps the latest measured configuration; the first full one syncs the IK."""
         if self.robot is None:
             return
         by_name = dict(zip(msg.name, msg.position))
         missing = [j for j in self.robot.joint_names if j not in by_name]
         if missing:
             if not self._synced:
-                self.get_logger().warn(
-                    f"joint_states missing {missing}, cannot sync IK", throttle_duration_sec=5.0
-                )
+                self.get_logger().warn(f"joint_states missing {missing}, cannot sync IK", throttle_duration_sec=5.0)
             return
         q = self.robot.neutral()
         for name in self.robot.joint_names:
@@ -287,20 +279,64 @@ class PrlTeleopNode(Node):
         if not self._synced:
             self.solver.reset_to(q)
             self._synced = True
+            if self._home_q is None:
+                self._home_q = q.copy()
+                self.get_logger().info("home = configuration at startup (hold A, dead-man released, to go back)")
             self.get_logger().info("synced to measured joint state, IK ticks starting")
 
+    def _home_held(self, arm: str) -> bool:
+        # A dead broadcaster/topic counts as released.
+        return self._home_down[arm] and time.monotonic() - self._home_stamp[arm] <= TARGET_TIMEOUT
+
+    def _home_step(self, arms: list[str]) -> JointState | None:
+        """One step of the joint-space move of `arms` to the home configuration, as the joint command."""
+        dt = 1.0 / RATE_HZ
+        q = self.solver.q
+        idx = np.unique(np.concatenate([self.robot.arm_q_indices(arm) for arm in arms]))
+        dq = self._home_q[idx] - q[idx]
+        dist = float(np.max(np.abs(dq)))
+        if dist < HOME_TOLERANCE:
+            if self._home_speed > 0.0:
+                self.get_logger().info(f"{arms}: home reached")
+            self._home_speed = 0.0
+            return None
+        # Trapezoidal speed of the farthest joint, the others scaled with it (straight line in joint space).
+        self._home_speed = min(self._home_speed + HOME_ACCEL * dt, HOME_SPEED, np.sqrt(2.0 * HOME_ACCEL * dist))
+        step = min(self._home_speed * dt, dist)
+        q_next = q.copy()
+        q_next[idx] += dq * (step / dist)
+        d_now, d_next = self.robot.min_collision_distance(q), self.robot.min_collision_distance(q_next)
+        if d_next < COLLISION_MARGIN and d_next < d_now:
+            self.get_logger().warn(f"home path blocked: collision distance {d_next * 1000:.0f} mm, stopped",
+                                   throttle_duration_sec=1.0)
+            self._home_speed = 0.0
+            return None
+        self.solver.configuration.update(q_next)
+        for arm in self._arm_names:
+            self.clutches[arm].hold(self.robot.forward_kinematics(q_next, arm))  # IK resumes from here
+        qdot = np.zeros(self.robot.model.nv)
+        for arm in arms:  # 1-DoF joints: idx_q == idx_v
+            qdot[self.robot.arm_q_indices(arm)] = (q_next - q)[self.robot.arm_q_indices(arm)] / dt
+        return self._joint_command(q_next, qdot)
+
+    def _joint_command(self, q: np.ndarray, qdot: np.ndarray) -> JointState:
+        q_by_name = self.robot.positions_by_name(q)
+        v_by_name = self.robot.velocities_by_name(qdot)
+        msg = JointState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.name = self.robot.joint_names
+        msg.position = [q_by_name[n] for n in self.robot.joint_names]
+        msg.velocity = [v_by_name[n] for n in self.robot.joint_names]
+        return msg
+
     def _resync_if_diverged(self) -> None:
-        """The IK integrates open-loop: if the robot didn't follow (hold, rate limit, reactivation),
-        re-sync it to the measured state and re-anchor the clutches, so the robot never races to
-        catch up with a target it fell behind."""
+        """The IK integrates open-loop: if the robot didn't follow, re-sync to the measured state
+        and re-anchor the clutches so the robot never races to catch up."""
         q_meas = self._q_measured
         err = np.max(np.abs(pin.difference(self.robot.model, self.solver.q, q_meas)))
-        if err <= self._resync_threshold:
+        if err <= RESYNC_THRESHOLD:
             return
-        self.get_logger().warn(
-            f"IK diverged from robot ({err:.2f} rad) -> re-sync + clutch re-anchor",
-            throttle_duration_sec=1.0,
-        )
+        self.get_logger().warn(f"IK diverged from robot ({err:.2f} rad) -> re-sync", throttle_duration_sec=1.0)
         self.solver.reset_to(q_meas)
         for arm, tracker in self.clutches.items():
             ee = self.robot.forward_kinematics(self.solver.q, arm)
@@ -311,6 +347,8 @@ class PrlTeleopNode(Node):
                 tracker.hold(ee)
 
     def _tick(self) -> None:
+        for arm in self._arm_names:
+            self._update_gripper(arm)  # independent of the IK (and of the dead-man), as the trigger button was
         if self.robot is None or not self._synced:
             return
         self._resync_if_diverged()
@@ -325,39 +363,44 @@ class PrlTeleopNode(Node):
 
             held = self._deadman_held(arm)
             if held and not tracker.engaged and controller_pose is not None:
-                # Re-anchor on every press: the robot never jumps to where the hand went while released.
+                # Re-anchor on every press: no jump to where the hand went while released.
                 tracker.engage(controller_pose, self.robot.forward_kinematics(self.solver.q, arm))
                 self.get_logger().info(f"{arm}: dead-man pressed -> tracking")
             elif not held and tracker.engaged:
                 tracker.disengage()
                 self.get_logger().info(f"{arm}: dead-man released -> holding pose")
 
-            if tracker.engaged and age > self._target_timeout:
-                self.get_logger().warn(
-                    f"target pose ({arm}) stale ({age:.2f}s) -> tracking last sample",
-                    throttle_duration_sec=1.0,
-                )
+            if tracker.engaged and age > TARGET_TIMEOUT:
+                self.get_logger().warn(f"{arm}: target pose stale ({age:.2f}s)", throttle_duration_sec=1.0)
             poses[arm] = tracker.compute_target(controller_pose if tracker.engaged else None)
 
+        # Return to home (hold-to-run), only while no arm is tracking.
+        homing = [arm for arm in self._arm_names if self._home_held(arm)] if self._home_q is not None else []
+        if homing and any(self.clutches[arm].engaged for arm in self._arm_names):
+            homing = []
+        if bool(homing) != self._homing:
+            self._homing = bool(homing)
+            self._home_speed = 0.0
+            self.get_logger().info(f"{homing}: A held -> returning home" if homing else "A released -> home stopped")
+        if homing:
+            msg = self._home_step(homing)
+            if msg is not None:
+                self._pub.publish(msg)
+            return
+
         try:
-            q_next, qdot = self.solver.solve(poses, self._dt)
+            q_next, qdot = self.solver.solve(poses, 1.0 / RATE_HZ)
         except Exception as exc:
             self.get_logger().warn(f"IK solve failed, holding last command: {exc}", throttle_duration_sec=1.0)
             return
 
-        q_by_name = self.robot.positions_by_name(q_next)
-        v_by_name = self.robot.velocities_by_name(qdot)
-
-        msg = JointState()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.name = self.robot.joint_names
-        msg.position = [q_by_name[n] for n in self.robot.joint_names]
-        msg.velocity = [v_by_name[n] for n in self.robot.joint_names]
-        self._pub.publish(msg)
+        self._pub.publish(self._joint_command(q_next, qdot))
 
 
 def main():
-    rclpy.init()
+    # Package config/teleop.yaml first; a --params-file given on the command line overrides it.
+    default_cfg = os.path.join(get_package_share_directory("prl_teleop"), "config", "teleop.yaml")
+    rclpy.init(args=[sys.argv[0], "--ros-args", "--params-file", default_cfg, "--", *sys.argv[1:]])
     node = None
     try:
         node = PrlTeleopNode()
