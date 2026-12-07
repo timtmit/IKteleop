@@ -35,14 +35,49 @@ class PoseRecorder(Node):
         with self._lock:
             self._samples.append(np.array([p.x, p.y, p.z]))
 
-    def mean_position(self, duration: float = 0.5) -> np.ndarray:
+    def latest(self) -> np.ndarray | None:
+        with self._lock:
+            return self._samples[-1].copy() if self._samples else None
+
+    def still_position(self, duration: float = 0.7) -> tuple[np.ndarray, float]:
+        """Mean position over `duration`, and how much the hand moved during it [m]."""
         with self._lock:
             self._samples.clear()
         time.sleep(duration)
         with self._lock:
             if not self._samples:
                 raise RuntimeError("no pose received - is the broadcaster running and the controller tracked?")
-            return np.mean(self._samples, axis=0)
+            pts = np.array(self._samples)
+        return pts.mean(axis=0), float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
+
+
+AXES = (("+X", "RED"), ("+Y", "GREEN"), ("+Z", "BLUE"))
+STILL_TOL = 0.01   # m, hand motion allowed while a position is recorded
+MIN_MOVE = 0.10    # m
+
+
+def wait_enter_with_live_distance(node: PoseRecorder, p0: np.ndarray) -> None:
+    """Show the distance from p0 live until Enter is pressed."""
+    done = threading.Event()
+    threading.Thread(target=lambda: (input(), done.set()), daemon=True).start()
+    while not done.wait(0.1):
+        p = node.latest()
+        if p is not None:
+            cm = np.linalg.norm(p - p0) * 100
+            hint = "keep going" if cm < 15 else ("good, now STOP and hold still, then press Enter" if cm < 35 else "too far, ~20 cm is enough")
+            print(f"\r      moved {cm:5.1f} cm  ({hint})          ", end="", flush=True)
+    print()
+
+
+def record_still(node: PoseRecorder, what: str) -> np.ndarray:
+    """Record a position, again until the hand was still."""
+    while True:
+        print(f"      recording {what}... DO NOT MOVE", flush=True)
+        p, motion = node.still_position()
+        if motion <= STILL_TOL:
+            print(f"      OK, {what} recorded.")
+            return p
+        input(f"      your hand moved {motion * 100:.1f} cm during the recording. Hold it STILL and press Enter to retry...")
 
 
 def main():
@@ -53,16 +88,30 @@ def main():
     executor.add_node(node)
     spin = threading.Thread(target=executor.spin, daemon=True)
     spin.start()
+    print(f"""
+Quest -> robot axis calibration ({topic})
+=========================================
+Reference: the robot frame shown in RViz (fixed frame = robot root, axes X red, Y green, Z blue).
+For each of the 3 axes:
+  1. hold the controller STILL anywhere, press Enter   (start point is recorded)
+  2. MOVE it ~20 cm straight along the axis arrow, without turning the wrist
+  3. STOP, hold STILL, press Enter                     (end point is recorded)
+The end point of an axis can be the start point of the next one: no need to come back.""")
     moves = []
     try:
-        for axis in ("+x", "+y", "+z"):
-            input("\nHold your hand still, then press Enter...")
-            p0 = node.mean_position()
-            input(f"Move your hand about 20 cm along robot {axis}, hold it still, then press Enter...")
-            d = node.mean_position() - p0
-            print(f"  robot {axis}  <-  Quest displacement {np.round(d, 3)} ({np.linalg.norm(d) * 100:.0f} cm)")
-            if np.linalg.norm(d) < 0.05:
-                raise RuntimeError("move < 5 cm, start over with a larger move")
+        for i, (axis, color) in enumerate(AXES, 1):
+            while True:
+                print(f"\n[{i}/3] Robot {axis} axis ({color} arrow in RViz)")
+                input("  1. Hold the controller STILL, then press Enter.")
+                p0 = record_still(node, "start point")
+                print(f"  2. MOVE NOW: ~20 cm along {axis} (direction of the {color} arrow).")
+                print("  3. Then STOP, hold STILL, and press Enter.")
+                wait_enter_with_live_distance(node, p0)
+                d = record_still(node, "end point") - p0
+                if np.linalg.norm(d) >= MIN_MOVE:
+                    break
+                print(f"  !! moved only {np.linalg.norm(d) * 100:.0f} cm (need >= {MIN_MOVE * 100:.0f} cm): redo this axis.")
+            print(f"  -> robot {axis}  <-  Quest displacement {np.round(d, 3)} ({np.linalg.norm(d) * 100:.0f} cm)")
             moves.append(d)
     finally:
         # Stop spinning before destroying anything, or the C++ side aborts at exit.
