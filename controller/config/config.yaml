@@ -3,20 +3,23 @@ controller:
     type: controller/Ros2Controller
 
     active_joint_names: 
-      - right_shoulder_pan_joint
-      - right_shoulder_lift_joint
-      - right_elbow_joint
-      - right_wrist_1_joint
-      - right_wrist_2_joint
-      - right_wrist_3_joint
-
-    passive_joint_names:
       - left_shoulder_pan_joint
       - left_shoulder_lift_joint
       - left_elbow_joint
       - left_wrist_1_joint
       - left_wrist_2_joint
       - left_wrist_3_joint
+
+    passive_joint_names:
+      - right_shoulder_pan_joint
+      - right_shoulder_lift_joint
+      - right_elbow_joint
+      - right_wrist_1_joint
+      - right_wrist_2_joint
+      - right_wrist_3_joint
+      - left_gripper_joint
+      - left_gripper_base_joint_gripper_left
+      - left_gripper_base_joint_gripper_right
 
     # rad/cycle: 0.016 = 2.0 rad/s at 125 Hz (real), 1.6 rad/s at 100 Hz (sim). UR5 URDF limit: pi rad/s.
     # Keep above the teleop max_joint_velocity (1.57 = 50% URDF) so it does not clamp per joint again.
@@ -28,7 +31,9 @@ controller:
     col_checking_horizon_steps: 5
     col_checking_horizon_time: 0.15  # Horizon duration (s), >= arm stopping time
     collision_margin: 0.0           # Min distance (m) between bodies before reporting a collision
-    joint_limit_margin: 0.05         # Margin (rad) from URDF joint limits
+    # Margin (rad) from URDF joint limits. 0 = same limits as the teleop IK, which clips to the URDF ones:
+    # a margin > 0 rejects (and freezes on) IK targets that are legal for the IK.
+    joint_limit_margin: 0.0
     control_period: 0.01         # fallback only: the actual cycle period is used
     ik_timeout: 0.1              # Max IK sample age (s) before extrapolation freezes
     ik_period: 0.02              # Nominal IK message period (50 Hz)
