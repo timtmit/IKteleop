@@ -1,77 +1,80 @@
 from __future__ import annotations
-import pinocchio as pin
+
 import numpy as np
+import pinocchio as pin
+
 
 class AnchorManager:
-    def __init__(
-        self,
-        position_scale: float = 1.0,
-        align_matrix: np.ndarray | None = None,
-        rotation_scale: float = 1.0,
-    ):
+    """Clutch between the controller and the end-effector target.
+
+    While engaged, the target is the end-effector pose at engage time plus the controller motion
+    since then, mapped to the robot axes (d_robot = align_matrix @ d_quest) and scaled."""
+
+    def __init__(self, position_scale: float, align_matrix: np.ndarray, rotation_scale: float):
         self.position_scale = position_scale
         self.rotation_scale = rotation_scale  # scales the rotation angle, axis unchanged
-        # Maps Quest world axes to robot base axes: d_robot = R_align @ d_quest.
-        self.R_align = align_matrix if align_matrix is not None else np.eye(3)
-        
-        self._engaged = False
-        self._anchor: pin.SE3 | None = None
-        self._reference: pin.SE3 | None = None
-        self._held: pin.SE3 | None = None
-
-    @property
-    def engaged(self) -> bool:
-        return self._engaged
+        self.R_align = align_matrix
+        self.engaged = False
+        self._reference: pin.SE3 | None = None  # controller pose at engage
+        self._anchor: pin.SE3 | None = None     # end-effector pose at engage
+        self._target: pin.SE3 | None = None
 
     @property
     def has_target(self) -> bool:
-        return self._held is not None
+        return self._target is not None
 
-    def engage(self, controller_pose: pin.SE3, robot_ee_pose: pin.SE3) -> None:
+    def engage(self, controller_pose: pin.SE3, ee_pose: pin.SE3) -> None:
         self._reference = controller_pose.copy()
-        self._anchor = robot_ee_pose.copy()
-        self._held = robot_ee_pose.copy()
-        self._engaged = True
+        self._anchor = ee_pose.copy()
+        self._target = ee_pose.copy()
+        self.engaged = True
 
     def disengage(self) -> None:
-        self._engaged = False
+        self.engaged = False
 
-    def hold(self, robot_ee_pose: pin.SE3) -> None:
-        """Disengage and hold `robot_ee_pose` as the target."""
-        self._engaged = False
-        self._held = robot_ee_pose.copy()
+    def hold(self, ee_pose: pin.SE3) -> None:
+        """Disengage and keep `ee_pose` as the target."""
+        self.engaged = False
+        self._target = ee_pose.copy()
+
+    def reanchor(self, controller_pose: pin.SE3) -> None:
+        """Restart from the current target, as if the dead-man was released and pressed again."""
+        if self.engaged and self._target is not None:
+            self.engage(controller_pose, self._target)
 
     def set_scales(self, position_scale: float, rotation_scale: float, controller_pose: pin.SE3 | None) -> None:
-        """Change the scales without moving the robot: while engaged, re-anchor on the current target,
-        otherwise anchor + new_scale * (old displacement) would jump."""
-        if self._engaged and controller_pose is not None and self._held is not None:
-            self.engage(controller_pose, self._held)
+        # Re-anchor first, otherwise the new scale applied to the displacement so far would jump.
+        if controller_pose is not None:
+            self.reanchor(controller_pose)
         self.position_scale = position_scale
         self.rotation_scale = rotation_scale
 
     def compute_target(self, controller_pose: pin.SE3 | None) -> pin.SE3:
-        if self._engaged:
-            if controller_pose is None or self._anchor is None or self._reference is None:
-                raise RuntimeError("compute_target(): engaged but missing a controller pose or an anchor")
+        if self._target is None:
+            raise RuntimeError("compute_target() called before engage() or hold()")
+        if not self.engaged:
+            return self._target
+        if controller_pose is None:
+            raise RuntimeError("compute_target(): engaged without a controller pose")
 
-            dp_vr = controller_pose.translation - self._reference.translation
-            dp_global = self.R_align @ dp_vr
-            dp_global *= self.position_scale
+        dp = self.position_scale * (self.R_align @ (controller_pose.translation - self._reference.translation))
+        # Hand rotation in the Quest frame, expressed in the robot base frame and applied about the tool point.
+        dR = self.R_align @ (controller_pose.rotation @ self._reference.rotation.T) @ self.R_align.T
+        if self.rotation_scale != 1.0:
+            dR = pin.exp3(self.rotation_scale * pin.log3(dR))
+        self._target = pin.SE3(dR @ self._anchor.rotation, self._anchor.translation + dp)
+        return self._target
 
-            # Hand rotation since engage, in the Quest world frame, mapped to the robot base frame:
-            # turning the hand about the vertical turns the tool about the vertical, whatever the
-            # tool or controller orientation.
-            dR_world_vr = controller_pose.rotation @ self._reference.rotation.T
-            dR_world = self.R_align @ dR_world_vr @ self.R_align.T
-            if self.rotation_scale != 1.0:
-                dR_world = pin.exp3(self.rotation_scale * pin.log3(dR_world))
-
-            new_translation = self._anchor.translation + dp_global
-            # Rotate about base-frame axes, pivoting on the tool point.
-            new_rotation = dR_world @ self._anchor.rotation
-            
-            self._held = pin.SE3(new_rotation, new_translation)
-            
-        if self._held is None:
-            raise RuntimeError("compute_target() called before any engage()")
-        return self._held
+    def limit_lag(self, ee_pose: pin.SE3, max_lag: float) -> bool:
+        """Shift the anchor so the target is at most `max_lag` (m) from the end-effector: the hand motion
+        the robot could not follow is dropped. Returns True if the anchor moved."""
+        if not self.engaged:
+            return False
+        lag = self._target.translation - ee_pose.translation
+        dist = float(np.linalg.norm(lag))
+        if dist <= max_lag:
+            return False
+        shift = lag * (1.0 - max_lag / dist)
+        self._anchor = pin.SE3(self._anchor.rotation, self._anchor.translation - shift)
+        self._target = pin.SE3(self._target.rotation, self._target.translation - shift)
+        return True
