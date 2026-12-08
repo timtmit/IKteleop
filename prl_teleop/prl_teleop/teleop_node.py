@@ -9,7 +9,7 @@ import pinocchio as pin
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from control_msgs.action import GripperCommand
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -134,6 +134,10 @@ class PrlTeleopNode(Node):
                 String, p("robot_description_semantic_topic"), self._on_robot_description_semantic, qos_latched
             )
         for arm in self._arm_names:
+            # Before the pose subscription: the velocity of a sample is published (and handled) first.
+            if self.has_parameter(f"velocity_topic.{arm}"):
+                self.create_subscription(TwistStamped, p(f"velocity_topic.{arm}"),
+                                         lambda msg, arm=arm: self._on_velocity(arm, msg), qos_fast)
             self.create_subscription(
                 PoseStamped, p(f"target_topic.{arm}"), lambda msg, arm=arm: self._on_target_pose(arm, msg), qos_fast
             )
@@ -179,6 +183,10 @@ class PrlTeleopNode(Node):
             stamp = self._now()
         if not self.targets[arm].set_pose(msg.pose, stamp):
             self.get_logger().warn(f"{arm}: invalid controller orientation, pose ignored", throttle_duration_sec=1.0)
+
+    def _on_velocity(self, arm: str, msg: TwistStamped) -> None:
+        # Same stamp as the pose of the same headset sample: that's how PoseTarget pairs them.
+        self.targets[arm].set_velocity(msg.twist, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
 
     def _now(self) -> float:
         """Node clock in s: the time base of the pose stamps (headset emit time, on the host clock)."""
