@@ -47,7 +47,9 @@ HOME_BUTTON = 0
 # Gripper: the trigger sets the finger opening (released = open, pressed = closed).
 GRIPPER_AXIS = 2
 GRIPPER_OPEN = 0.11         # m, WSG-50 width
-GRIPPER_CLOSED = 0.0
+# Below 0 on purpose: the WSG script stops the fingers at its minimum width but sets the grip force from
+# this target's depth in the part. -force_travel (wsg50_setup.yaml) gives max_force whatever the part width.
+GRIPPER_CLOSED = -0.02      # m
 GRIPPER_TRIGGER_DEADZONE = 0.05  # at each end of the trigger range
 GRIPPER_RATE = 50.0         # Hz, max goal rate
 GRIPPER_DEADBAND = 0.0005   # m, smaller width changes are not sent
