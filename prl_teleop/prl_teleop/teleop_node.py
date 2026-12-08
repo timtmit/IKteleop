@@ -30,7 +30,7 @@ IK_GAIN = 0.5               # fraction of the ee error closed per tick, < 1 smoo
 IK_DAMPING = 1e-2
 MAX_JOINT_VELOCITY = 1.57   # rad/s, below the controller rate limit (2.0 rad/s)
 COLLISION_MARGIN = 0.01     # m
-POSE_RESAMPLE_DELAY = 0.04  # s, see PoseTarget (72 Hz stream with dropped frames + ADB jitter)
+POSE_RESAMPLE_DELAY = 0.025  # s, see PoseTarget. 120 Hz stream: latest sample at most 18.5 ms old (dropped frame + ADB)
 # When the collision barrier holds the IK back, the target would run away and the robot race to catch up
 # once free: within BARRIER_ACTIVE_DISTANCE of a collision, the target is kept within MAX_BARRIER_LAG.
 BARRIER_ACTIVE_DISTANCE = COLLISION_MARGIN + 0.005  # m
