@@ -22,43 +22,42 @@ from .pink_solver import PinkIKSolver
 from .pose_target import OneEuroPoseFilter, PoseTarget
 from .robot_model import RobotModel
 
-# Tuned values. Setup-dependent ones (topics, frames, scales, filter gains) are in config/teleop.yaml.
+# Setup-dependent values (topics, frames, scales, filter gains) are in config/teleop.yaml.
 RATE_HZ = 50.0
-TARGET_TIMEOUT = 0.2      # s, older pose / Joy = stale (dead-man counts as released)
-RESYNC_THRESHOLD = 0.3    # rad, max |q_ik - q_measured| before re-sync
-IK_GAIN = 1.0             # fraction of ee error closed per tick (smoothing is done by the One Euro filter)
+TARGET_TIMEOUT = 0.2        # s, older pose / Joy is stale (dead-man counts as released)
+RESYNC_THRESHOLD = 0.3      # rad, max |q_ik - q_measured| before re-sync
+IK_GAIN = 0.5               # fraction of the ee error closed per tick, < 1 smooths the uneven Quest stream
 IK_DAMPING = 1e-2
-MAX_JOINT_VELOCITY = 1.57  # rad/s, <= controller rate limit (2.0 rad/s)
-COLLISION_MARGIN = 0.01   # m
+MAX_JOINT_VELOCITY = 1.57   # rad/s, below the controller rate limit (2.0 rad/s)
+COLLISION_MARGIN = 0.01     # m
+POSE_RESAMPLE_DELAY = 0.04  # s, see PoseTarget (72 Hz stream with dropped frames + ADB jitter)
+# When the collision barrier holds the IK back, the target would run away and the robot race to catch up
+# once free: within BARRIER_ACTIVE_DISTANCE of a collision, the target is kept within MAX_BARRIER_LAG.
+BARRIER_ACTIVE_DISTANCE = COLLISION_MARGIN + 0.005  # m
+MAX_BARRIER_LAG = 0.02      # m
 
-# Quest Joy buttons (oculus_broadcaster): 0 = A/X, 1 = B/Y, 3 = index trigger, 4 = grip.
+# Quest Joy (oculus_broadcaster): buttons 0 = A/X, 1 = B/Y, 4 = grip; axis 2 = index trigger (0..1).
 DEADMAN_BUTTON = 4
-GRIPPER_BUTTON = 3        # fallback when the Joy has no axes: hold = close, release = open
-# Proportional gripper: the analog index trigger (Joy axis, 0 released .. 1 pressed) sets the finger opening,
-# OPEN at 0 and CLOSED at 1. With the WSG script mode, pressing on after the contact raises the clamping force.
-GRIPPER_AXIS = 2
-GRIPPER_TRIGGER_DEADZONE = 0.05  # trigger below this = fully open, above 1 - this = fully closed
-GRIPPER_RATE = 50.0       # Hz, max rate of gripper goals (the driver streams the target to the gripper at 50 Hz)
-GRIPPER_DEADBAND = 0.0005 # m, new goal only when the width moved more than this (= gripper script deadband;
-                          # 2 mm made visible steps, and 3.5 N force steps once on a part)
-GRIPPER_FILTER_TAU = 0.04 # s, low-pass on the trigger: removes the jitter of the analog axis (adds ~40 ms lag)
-GRIPPER_HYSTERESIS = 0.025  # trigger units (~2.7 mm of width): the command only follows the trigger once it moved
-                            # more than this from the held value (backlash): small finger tremor is ignored,
-                            # deliberate moves are followed with this lag. Raise it if holding still is still hard.
-SCALE_DOWN_BUTTON = 0     # while tracking only: released dead-man, the same button is HOME_BUTTON
+SCALE_DOWN_BUTTON = 0       # while tracking; dead-man released, the same button is HOME_BUTTON
 SCALE_UP_BUTTON = 1
 SCALE_STEP = 0.25
 SCALE_MAX = 2.0
-
-# Return to home: the arm joint configuration measured when the node started. Hold HOME_BUTTON with the dead-man
-# released: the arm joints move there in a straight line in joint space (hold-to-run: release = stop where it is).
 HOME_BUTTON = 0
-HOME_SPEED = 0.5          # rad/s, max speed of the farthest joint
-HOME_ACCEL = 1.0          # rad/s^2, start/stop ramp
-HOME_TOLERANCE = 1e-3     # rad, home reached
 
-GRIPPER_OPEN = 0.11       # m, WSG-50 width
+# Gripper: the trigger sets the finger opening (released = open, pressed = closed).
+GRIPPER_AXIS = 2
+GRIPPER_OPEN = 0.11         # m, WSG-50 width
 GRIPPER_CLOSED = 0.0
+GRIPPER_TRIGGER_DEADZONE = 0.05  # at each end of the trigger range
+GRIPPER_RATE = 50.0         # Hz, max goal rate
+GRIPPER_DEADBAND = 0.0005   # m, smaller width changes are not sent
+GRIPPER_FILTER_TAU = 0.04   # s, low-pass on the trigger
+GRIPPER_HYSTERESIS = 0.025  # trigger units, ignores finger tremor
+
+# Return home (hold A, dead-man released): straight line in joint space to the configuration at startup.
+HOME_SPEED = 0.5            # rad/s, farthest joint
+HOME_ACCEL = 1.0            # rad/s^2
+HOME_TOLERANCE = 1e-3       # rad
 
 _FILTER_ATTRS = {
     "filter_min_cutoff": "min_cutoff",
@@ -89,15 +88,15 @@ class PrlTeleopNode(Node):
         def make_filter():
             return OneEuroPoseFilter(*(float(p(n)) for n in _FILTER_ATTRS))
 
-        self.targets = {arm: PoseTarget(make_filter()) for arm in self._arm_names}
+        self.targets = {arm: PoseTarget(make_filter(), delay=POSE_RESAMPLE_DELAY) for arm in self._arm_names}
+        self._jumps_seen = {arm: 0 for arm in self._arm_names}
         self._deadman_stamp = {arm: float("-inf") for arm in self._arm_names}  # last "held" Joy
         self._scale_pressed = {arm: (False, False) for arm in self._arm_names}
         self._home_stamp = {arm: float("-inf") for arm in self._arm_names}  # last Joy with HOME_BUTTON held
         self._home_down = {arm: False for arm in self._arm_names}  # HOME_BUTTON held in the latest Joy
         self._home_q: np.ndarray | None = None  # measured configuration at the first sync
-        self._home_speed = 0.0                  # current homing speed (ramp)
+        self._home_speed = 0.0
         self._homing = False
-        self._gripper_pressed = {arm: False for arm in self._arm_names}
         self._gripper_trigger: dict[str, float | None] = {arm: None for arm in self._arm_names}  # latest axis
         self._gripper_filtered: dict[str, tuple[float, float] | None] = {arm: None for arm in self._arm_names}  # (value, time)
         self._gripper_held: dict[str, float | None] = {arm: None for arm in self._arm_names}  # after hysteresis
@@ -151,7 +150,6 @@ class PrlTeleopNode(Node):
         # Must be capped before PinkIKSolver reads it.
         self.robot.model.velocityLimit = np.minimum(self.robot.model.velocityLimit, MAX_JOINT_VELOCITY)
         self.solver = PinkIKSolver(self.robot, gain=IK_GAIN, damping=IK_DAMPING)
-        self._synced = False
         self.get_logger().info(f"model built ({len(self.robot.joint_names)} joints), waiting for /joint_states...")
         if self._collision_avoidance and self._srdf_xml is None:
             self.get_logger().warn("no SRDF yet: IK runs WITHOUT collision avoidance until one is received")
@@ -174,8 +172,15 @@ class PrlTeleopNode(Node):
         )
 
     def _on_target_pose(self, arm: str, msg: PoseStamped) -> None:
-        if not self.targets[arm].set_pose(msg.pose):
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if stamp <= 0.0:  # unstamped publisher: reception time
+            stamp = self._now()
+        if not self.targets[arm].set_pose(msg.pose, stamp):
             self.get_logger().warn(f"{arm}: invalid controller orientation, pose ignored", throttle_duration_sec=1.0)
+
+    def _now(self) -> float:
+        """Node clock in s: the time base of the pose stamps (headset emit time, on the host clock)."""
+        return self.get_clock().now().nanoseconds * 1e-9
 
     def _on_joy(self, arm: str, msg: Joy) -> None:
         def down(i: int) -> bool:
@@ -199,18 +204,11 @@ class PrlTeleopNode(Node):
             new = float(np.clip(round((old + step * SCALE_STEP) / SCALE_STEP) * SCALE_STEP, SCALE_STEP, SCALE_MAX))
             rot = new * self._rot_per_pos
             if new != old:
-                tracker.set_scales(new, rot, self.targets[arm].get()[0])
+                tracker.set_scales(new, rot, self.targets[arm].get(self._now())[0])
             self.get_logger().info(f"{arm}: position_scale = {new:.2f}, rotation_scale = {rot:.2f}")
 
-        if not self._quest_gripper:
-            pass
-        elif GRIPPER_AXIS < len(msg.axes):
-            self._gripper_trigger[arm] = float(msg.axes[GRIPPER_AXIS])  # sent from _tick, rate limited
-        else:
-            g = down(GRIPPER_BUTTON)
-            if g != self._gripper_pressed[arm]:
-                self._gripper_pressed[arm] = g
-                self._send_gripper(arm, GRIPPER_CLOSED if g else GRIPPER_OPEN)
+        if self._quest_gripper and GRIPPER_AXIS < len(msg.axes):
+            self._gripper_trigger[arm] = float(msg.axes[GRIPPER_AXIS])  # sent from _tick
 
     def _update_gripper(self, arm: str) -> None:
         """Analog trigger -> finger opening, sent at most GRIPPER_RATE and only when it moved."""
@@ -231,7 +229,7 @@ class PrlTeleopNode(Node):
         t = (held - GRIPPER_TRIGGER_DEADZONE) / (1.0 - 2.0 * GRIPPER_TRIGGER_DEADZONE)
         width = GRIPPER_OPEN + (GRIPPER_CLOSED - GRIPPER_OPEN) * float(np.clip(t, 0.0, 1.0))
         last_width, last_time = self._gripper_sent[arm]
-        if now - last_time < 0.9 / GRIPPER_RATE:  # 0.9: tick jitter must not skip every other 50 Hz tick
+        if now - last_time < 0.9 / GRIPPER_RATE:  # 0.9: tick jitter must not skip every other tick
             return
         if not np.isnan(last_width) and abs(width - last_width) < GRIPPER_DEADBAND:
             return
@@ -257,7 +255,7 @@ class PrlTeleopNode(Node):
         updates = {_FILTER_ATTRS[q.name]: float(q.value) for q in params if q.name in _FILTER_ATTRS}
         for target in self.targets.values():
             for attr, value in updates.items():
-                setattr(target._filter, attr, value)
+                setattr(target.filter, attr, value)
         if updates:
             self.get_logger().info(f"filter updated: {updates}")
         return SetParametersResult(successful=True)
@@ -340,23 +338,45 @@ class PrlTeleopNode(Node):
         self.solver.reset_to(q_meas)
         for arm, tracker in self.clutches.items():
             ee = self.robot.forward_kinematics(self.solver.q, arm)
-            controller_pose, _ = self.targets[arm].get()
+            controller_pose, _ = self.targets[arm].get(self._now())
             if tracker.engaged and controller_pose is not None:
                 tracker.engage(controller_pose, ee)
             else:
                 tracker.hold(ee)
 
+    def _drop_blocked_lag(self, arm: str, tracker: AnchorManager, controller_pose: pin.SE3, target: pin.SE3) -> pin.SE3:
+        """Target `arm` actually sent to the IK: see BARRIER_ACTIVE_DISTANCE."""
+        q = self.solver.q
+        ee = self.robot.forward_kinematics(q, arm)
+        if np.linalg.norm(target.translation - ee.translation) <= MAX_BARRIER_LAG:
+            return target  # common case: no distance query
+        dist = self.robot.min_collision_distance(q)
+        if dist >= BARRIER_ACTIVE_DISTANCE or not tracker.limit_lag(ee, MAX_BARRIER_LAG):
+            return target
+        self.get_logger().info(
+            f"{arm}: IK held by the collision barrier ({dist * 1000:.0f} mm), hand motion into it dropped",
+            throttle_duration_sec=1.0)
+        return tracker.compute_target(controller_pose)
+
     def _tick(self) -> None:
         for arm in self._arm_names:
-            self._update_gripper(arm)  # independent of the IK (and of the dead-man), as the trigger button was
+            self._update_gripper(arm)  # independent of the IK and of the dead-man
         if self.robot is None or not self._synced:
             return
         self._resync_if_diverged()
 
         poses: dict[str, pin.SE3] = {}
         for arm in self._arm_names:
-            controller_pose, age = self.targets[arm].get()
+            controller_pose, age = self.targets[arm].get(self._now())
             tracker = self.clutches[arm]
+
+            jumps = self.targets[arm].jumps
+            if jumps != self._jumps_seen[arm]:
+                self._jumps_seen[arm] = jumps
+                if tracker.engaged and controller_pose is not None:
+                    tracker.reanchor(controller_pose)
+                    self.get_logger().warn(f"{arm}: controller tracking jump or gap, re-anchored (robot not moved)",
+                                           throttle_duration_sec=1.0)
 
             if not tracker.has_target:
                 tracker.hold(self.robot.forward_kinematics(self.solver.q, arm))
@@ -371,8 +391,11 @@ class PrlTeleopNode(Node):
                 self.get_logger().info(f"{arm}: dead-man released -> holding pose")
 
             if tracker.engaged and age > TARGET_TIMEOUT:
-                self.get_logger().warn(f"{arm}: target pose stale ({age:.2f}s)", throttle_duration_sec=1.0)
+                self.get_logger().warn(f"{arm}: target pose stale ({age:.2f} s), controller out of the cameras' view?",
+                                       throttle_duration_sec=1.0)
             poses[arm] = tracker.compute_target(controller_pose if tracker.engaged else None)
+            if tracker.engaged and self.solver.barriers:
+                poses[arm] = self._drop_blocked_lag(arm, tracker, controller_pose, poses[arm])
 
         # Return to home (hold-to-run), only while no arm is tracking.
         homing = [arm for arm in self._arm_names if self._home_held(arm)] if self._home_q is not None else []
