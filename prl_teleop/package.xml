@@ -14,8 +14,8 @@
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>controller_manager</exec_depend>
   <exec_depend>ros2controlcli</exec_depend>
-  <exec_depend>controller</exec_depend>
-  <exec_depend>oculus_description</exec_depend>
+  <exec_depend>safe_joint_controller</exec_depend>
+  <exec_depend>quest_description</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

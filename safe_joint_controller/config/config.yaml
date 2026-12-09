@@ -1,6 +1,6 @@
-controller:
+safe_joint_controller:
   ros__parameters:
-    type: controller/Ros2Controller
+    type: safe_joint_controller/SafeJointController
 
     active_joint_names: 
       - left_shoulder_pan_joint

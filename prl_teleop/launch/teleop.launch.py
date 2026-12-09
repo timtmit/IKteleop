@@ -1,16 +1,16 @@
 """VR teleop of the left arm (WSG-50 side) with the Quest right controller.
 
 Starts, on top of an already running robot (ros2 launch prl_ur5_run real.launch.py / sim.launch.py):
-  1. the Quest reader (oculus_description/oculus.launch.py): /oculus_broadcaster/<side>/pose and /joy
-  2. the IK safety controller `controller` (IKteleop/controller), loaded inactive
-  3. a switch: left_joint_trajectory_controller -> controller (same position command interfaces)
+  1. the Quest reader (quest_description/quest.launch.py): /quest_broadcaster/<side>/pose and /joy
+  2. the IK safety controller `safe_joint_controller` (IKteleop/safe_joint_controller), loaded inactive
+  3. a switch: left_joint_trajectory_controller -> safe_joint_controller (same position command interfaces)
   4. the teleop node (prl_teleop/config/teleop.yaml), once the switch succeeded
 
 Usage:
   ros2 launch prl_teleop teleop.launch.py
-  ros2 launch prl_teleop teleop.launch.py launch_oculus:=false teleop_params:=/path/to/teleop.yaml
+  ros2 launch prl_teleop teleop.launch.py launch_quest:=false teleop_params:=/path/to/teleop.yaml
 Back to the trajectory controller (MoveIt) after teleop:
-  ros2 control switch_controllers --deactivate controller --activate left_joint_trajectory_controller
+  ros2 control switch_controllers --deactivate safe_joint_controller --activate left_joint_trajectory_controller
 """
 
 from launch import LaunchDescription
@@ -29,18 +29,18 @@ from launch_ros.substitutions import FindPackageShare
 
 
 def generate_launch_description():
-    launch_oculus = LaunchConfiguration("launch_oculus")
+    launch_quest = LaunchConfiguration("launch_quest")
     controller_params = LaunchConfiguration("controller_params")
     teleop_params = LaunchConfiguration("teleop_params")
     replaced_controller = LaunchConfiguration("replaced_controller")
     controller_manager = LaunchConfiguration("controller_manager")
 
     args = [
-        DeclareLaunchArgument("launch_oculus", default_value="true",
+        DeclareLaunchArgument("launch_quest", default_value="true",
                               description="Start the Quest reader (false if it already runs)"),
         DeclareLaunchArgument("controller_params",
                               default_value=PathJoinSubstitution(
-                                  [FindPackageShare("controller"), "config", "config.yaml"]),
+                                  [FindPackageShare("safe_joint_controller"), "config", "config.yaml"]),
                               description="Parameters of the IK safety controller"),
         DeclareLaunchArgument("teleop_params",
                               default_value=PathJoinSubstitution(
@@ -52,9 +52,9 @@ def generate_launch_description():
                               description="Robot controller manager"),
     ]
 
-    oculus = IncludeLaunchDescription(
-        PathJoinSubstitution([FindPackageShare("oculus_description"), "launch", "oculus.launch.py"]),
-        condition=IfCondition(launch_oculus),
+    quest = IncludeLaunchDescription(
+        PathJoinSubstitution([FindPackageShare("quest_description"), "launch", "quest.launch.py"]),
+        condition=IfCondition(launch_quest),
     )
 
     # Loaded inactive: it would fail to activate while the trajectory controller holds the interfaces.
@@ -62,7 +62,7 @@ def generate_launch_description():
         package="controller_manager",
         executable="spawner",
         arguments=[
-            "controller",
+            "safe_joint_controller",
             "--param-file", controller_params,
             "--controller-manager", controller_manager,
             "--inactive",
@@ -75,7 +75,7 @@ def generate_launch_description():
         cmd=[
             FindExecutable(name="ros2"), "control", "switch_controllers",
             "--deactivate", replaced_controller,
-            "--activate", "controller",
+            "--activate", "safe_joint_controller",
             "--strict",
             "-c", controller_manager,
         ],
@@ -97,10 +97,10 @@ def generate_launch_description():
         return handler
 
     return LaunchDescription(args + [
-        oculus,
+        quest,
         spawner,
         RegisterEventHandler(OnProcessExit(target_action=spawner,
-                                           on_exit=on_exit(switch, "loading `controller`"))),
+                                           on_exit=on_exit(switch, "loading `safe_joint_controller`"))),
         RegisterEventHandler(OnProcessExit(target_action=switch,
                                            on_exit=on_exit(teleop, "controller switch"))),
     ])

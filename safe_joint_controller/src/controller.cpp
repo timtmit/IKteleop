@@ -1,4 +1,4 @@
-#include "controller/controller.hpp"
+#include "safe_joint_controller/controller.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +14,7 @@
 #include "pinocchio/algorithm/joint-configuration.hpp"
 #include "pinocchio/collision/broadphase-callbacks.hpp"
 
-namespace controller
+namespace safe_joint_controller
 {
 
 namespace
@@ -559,4 +559,4 @@ const Eigen::VectorXd & Controller::compute_command(double now, double dt)
   return command_ros_;
 }
 
-}  // namespace controller
+}  // namespace safe_joint_controller

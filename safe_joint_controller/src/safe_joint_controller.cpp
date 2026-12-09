@@ -1,4 +1,4 @@
-#include "controller/ros2_controller.hpp"
+#include "safe_joint_controller/safe_joint_controller.hpp"
 
 #include <algorithm>
 
@@ -6,16 +6,16 @@
 #include "hardware_interface/loaned_state_interface.hpp"
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 
-namespace controller
+namespace safe_joint_controller
 {
 
-Ros2Controller::Ros2Controller()
+SafeJointController::SafeJointController()
 : controller_interface::ControllerInterface()
 {
 }
 
 // Parameters only: the Pinocchio model is built in on_configure.
-controller_interface::CallbackReturn Ros2Controller::on_init()
+controller_interface::CallbackReturn SafeJointController::on_init()
 {
   try
   {
@@ -63,7 +63,7 @@ controller_interface::CallbackReturn Ros2Controller::on_init()
 }
 
 // URDF and SRDF are read as XML strings from latched (transient_local) topics.
-bool Ros2Controller::fetch_robot_description()
+bool SafeJointController::fetch_robot_description()
 {
   auto node = get_node();
   const auto timeout = std::chrono::duration<double>(robot_description_timeout_);
@@ -133,7 +133,7 @@ bool Ros2Controller::fetch_robot_description()
 }
 
 // state_joint_names_ must be set here: *_interface_configuration() is queried after on_configure.
-controller_interface::CallbackReturn Ros2Controller::on_configure(
+controller_interface::CallbackReturn SafeJointController::on_configure(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {
   auto node = get_node();
@@ -184,7 +184,7 @@ controller_interface::CallbackReturn Ros2Controller::on_configure(
   // Non-RT callback; samples reach update() through Controller's RealtimeBuffer.
   ik_subscription_ = node->create_subscription<sensor_msgs::msg::JointState>(
     target_topic_, rclcpp::SystemDefaultsQoS(),
-    std::bind(&Ros2Controller::ik_callback, this, std::placeholders::_1));
+    std::bind(&SafeJointController::ik_callback, this, std::placeholders::_1));
 
   // Off by default: nothing is created and update() skips it.
   rt_command_publisher_.reset();
@@ -204,7 +204,7 @@ controller_interface::CallbackReturn Ros2Controller::on_configure(
 }
 
 // Joints are matched by name, not by message order.
-void Ros2Controller::ik_callback(const sensor_msgs::msg::JointState::SharedPtr msg)
+void SafeJointController::ik_callback(const sensor_msgs::msg::JointState::SharedPtr msg)
 {
   Eigen::VectorXd q_ik(static_cast<Eigen::Index>(active_joint_names_.size()));
   Eigen::VectorXd qdot_ik(static_cast<Eigen::Index>(active_joint_names_.size()));
@@ -247,7 +247,7 @@ void Ros2Controller::ik_callback(const sensor_msgs::msg::JointState::SharedPtr m
   controller_.push_ik_sample(q_ik, qdot_ik, stamp_s);
 }
 
-controller_interface::InterfaceConfiguration Ros2Controller::command_interface_configuration()
+controller_interface::InterfaceConfiguration SafeJointController::command_interface_configuration()
 const
 {
   controller_interface::InterfaceConfiguration config;
@@ -261,7 +261,7 @@ const
   return config;
 }
 
-controller_interface::InterfaceConfiguration Ros2Controller::state_interface_configuration()
+controller_interface::InterfaceConfiguration SafeJointController::state_interface_configuration()
 const
 {
   controller_interface::InterfaceConfiguration config;
@@ -277,7 +277,7 @@ const
 }
 
 // Claimed interfaces come in no guaranteed order; reorder them as Controller expects.
-bool Ros2Controller::order_interface_handles()
+bool SafeJointController::order_interface_handles()
 {
   auto node = get_node();
 
@@ -335,7 +335,7 @@ bool Ros2Controller::order_interface_handles()
   return true;
 }
 
-controller_interface::CallbackReturn Ros2Controller::on_activate(
+controller_interface::CallbackReturn SafeJointController::on_activate(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {
   if (!order_interface_handles())
@@ -357,7 +357,7 @@ controller_interface::CallbackReturn Ros2Controller::on_activate(
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
-controller_interface::CallbackReturn Ros2Controller::on_deactivate(
+controller_interface::CallbackReturn SafeJointController::on_deactivate(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {
   cmd_position_handles_.clear();
@@ -369,7 +369,7 @@ controller_interface::CallbackReturn Ros2Controller::on_deactivate(
 }
 
 // RT loop: no allocation; Controller is configured since on_configure/on_activate succeeded.
-controller_interface::return_type Ros2Controller::update(
+controller_interface::return_type SafeJointController::update(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & period)
 {
   for (size_t i = 0; i < state_joint_names_.size(); ++i)
@@ -408,8 +408,8 @@ controller_interface::return_type Ros2Controller::update(
   return controller_interface::return_type::OK;
 }
 
-}  // namespace controller
+}  // namespace safe_joint_controller
 
 #include "pluginlib/class_list_macros.hpp"
 
-PLUGINLIB_EXPORT_CLASS(controller::Ros2Controller, controller_interface::ControllerInterface)
+PLUGINLIB_EXPORT_CLASS(safe_joint_controller::SafeJointController, controller_interface::ControllerInterface)

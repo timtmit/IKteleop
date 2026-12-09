@@ -1,11 +1,11 @@
-#ifndef CONTROLLER__ROS2_CONTROLLER_HPP_
-#define CONTROLLER__ROS2_CONTROLLER_HPP_
+#ifndef SAFE_JOINT_CONTROLLER__SAFE_JOINT_CONTROLLER_HPP_
+#define SAFE_JOINT_CONTROLLER__SAFE_JOINT_CONTROLLER_HPP_
 
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "controller/controller.hpp"
+#include "safe_joint_controller/controller.hpp"
 
 #include "controller_interface/controller_interface.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -14,13 +14,13 @@
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/string.hpp"
 
-namespace controller
+namespace safe_joint_controller
 {
 
-class Ros2Controller : public controller_interface::ControllerInterface
+class SafeJointController : public controller_interface::ControllerInterface
 {
 public:
-  Ros2Controller();
+  SafeJointController();
 
   controller_interface::CallbackReturn on_init() override;
 
@@ -79,6 +79,6 @@ private:
   Eigen::VectorXd velocities_ros_rt_;
 };
 
-}  // namespace controller
+}  // namespace safe_joint_controller
 
-#endif  // CONTROLLER__ROS2_CONTROLLER_HPP_
+#endif  // SAFE_JOINT_CONTROLLER__SAFE_JOINT_CONTROLLER_HPP_

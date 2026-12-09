@@ -8,15 +8,15 @@
       left: left_tool0
     # Left arm (the one with the WSG-50) driven by the RIGHT Quest controller.
     target_topic:
-      left: /oculus_broadcaster/right/pose
+      left: /quest_broadcaster/right/pose
     velocity_topic:              # optional: controller velocity, tells a tracking glitch from a real motion
-      left: /oculus_broadcaster/right/twist
+      left: /quest_broadcaster/right/twist
     joy_topic:
-      left: /oculus_broadcaster/right/joy   # grip = dead-man, trigger = gripper, B = scale up, A = scale down (tracking) / hold = return home (not tracking)
+      left: /quest_broadcaster/right/joy   # grip = dead-man, trigger = gripper, B = scale up, A = scale down (tracking) / hold = return home (not tracking)
     quest_gripper: true          # false: the Quest trigger does not drive the gripper (another node does)
 
     joint_states_topic: /joint_states
-    output_topic: /controller/target
+    output_topic: /safe_joint_controller/target
     robot_description_topic: /robot_description
     robot_description_semantic_topic: /robot_srdf_description
     collision_avoidance: true

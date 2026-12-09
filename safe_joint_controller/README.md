@@ -1,4 +1,4 @@
-# safety_filter_controller
+# safe_joint_controller
 
 Chainable `ros2_control` controller for streaming a joint-position policy
 output to a UR (or any position-controlled) arm through a real-time safety
@@ -11,12 +11,12 @@ layer, instead of going through a `forward_position_controller`.
 `ChainableControllerInterface` — it exposes no reference interfaces, so
 nothing can be chained in front of it. Since it adds no logic of its own
 (it just forwards a topic to the hardware), there is no reason to keep it
-in the chain anyway. `SafetyFilterController` claims the hardware
+in the chain anyway. `SafeJointController` claims the hardware
 `<joint>/position` command interfaces directly and is the terminal
 controller:
 
 ```
-policy → [SafetyFilterController] → hardware (UR)
+policy → [SafeJointController] → hardware (UR)
 ```
 
 If you later want a strict "reference generation" / "low-level control"
@@ -71,7 +71,7 @@ rather than jumping or stopping abruptly).
 
 ## Parameters
 
-See [`config/safety_filter_controller.yaml`](config/safety_filter_controller.yaml).
+See [`config/config.yaml`](config/config.yaml).
 
 ## Known gaps / next steps
 

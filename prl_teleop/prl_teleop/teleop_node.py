@@ -39,7 +39,7 @@ MAX_BARRIER_LAG = 0.02      # m
 MAX_FEEDFORWARD_LEAD = 0.03      # m
 MAX_FEEDFORWARD_LEAD_ROT = 0.2   # rad
 
-# Quest Joy (oculus_broadcaster): buttons 0 = A/X, 1 = B/Y, 4 = grip; axis 2 = index trigger (0..1).
+# Quest Joy (quest_broadcaster): buttons 0 = A/X, 1 = B/Y, 4 = grip; axis 2 = index trigger (0..1).
 DEADMAN_BUTTON = 4
 SCALE_DOWN_BUTTON = 0       # while tracking; dead-man released, the same button is HOME_BUTTON
 SCALE_UP_BUTTON = 1

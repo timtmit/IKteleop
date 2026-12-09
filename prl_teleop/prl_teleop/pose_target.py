@@ -122,7 +122,7 @@ class PoseTarget:
         p = np.array([pose.position.x, pose.position.y, pose.position.z])
         q = np.array([pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w])
         n = np.linalg.norm(q)
-        # The Oculus HW interface publishes (0,0,0,0) until a controller is tracked.
+        # The Quest HW interface publishes (0,0,0,0) until a controller is tracked.
         if not (np.isfinite(n) and n > 0.5 and np.all(np.isfinite(p))):
             return False
         self.set(pin.SE3(pin.Quaternion(q / n), p), stamp)

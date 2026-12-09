@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
-  <name>controller</name>
+  <name>safe_joint_controller</name>
   <version>0.1.0</version>
   <description>
     Chainable ros2_control controller that validates/clamps a streamed joint

@@ -3,7 +3,7 @@
 Writes the same dataset format as teleop_share's lerobot_recorder (LeRobot v3, robot_type
 mantis_follower), so datasets train the same way:
   action      = `<joint>.pos` from the IK output, i.e. the joint command sent to the controller
-                (/controller/target) + binary `gripper.pos`
+                (/safe_joint_controller/target) + binary `gripper.pos`
   observation = `<joint>.pos` from /joint_states + `gripper.pos` + one image per camera
   meta/intrinsics.json + meta/extrinsics.json beside the dataset
 One frame per primary-camera image. Buttons (left Joy): X = start / stop, Y = discard.
@@ -115,8 +115,8 @@ class RecorderNode(Node):
         self.declare_parameter("grip_close", 0.0)
         self.declare_parameter("grip_closed_below", 0.10)
         self.declare_parameter("joint_states_topic", "/joint_states")
-        self.declare_parameter("action_topic", "/controller/target")
-        self.declare_parameter("buttons_topic", "/oculus_broadcaster/left/joy")
+        self.declare_parameter("action_topic", "/safe_joint_controller/target")
+        self.declare_parameter("buttons_topic", "/quest_broadcaster/left/joy")
         self.declare_parameter("start_stop_button", 0)  # left Joy: 0 = X
         self.declare_parameter("discard_button", 1)     # left Joy: 1 = Y
         self.declare_parameter("voice", False)          # spoken episode events (spd-say / espeak)

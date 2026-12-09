@@ -1,7 +1,7 @@
 """Measure the Quest -> robot axis mapping (`align_matrix` in config/teleop.yaml).
 
 Move the controller ~20 cm along +X, +Y, +Z of the robot frame shown in RViz, grip held during each
-move. Run it with only `ros2 launch oculus_description oculus.launch.py`, NOT with the teleop node
+move. Run it with only `ros2 launch quest_description quest.launch.py`, NOT with the teleop node
 (the grip is its dead-man)."""
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Joy
 
-GRIP_BUTTON = 4     # oculus_broadcaster Joy
+GRIP_BUTTON = 4     # quest_broadcaster Joy
 POINT_WINDOW = 0.2  # s, a point is the mean position over this window before the press / release
 STILL_TOL = 0.01    # m, hand motion allowed in that window
 MIN_MOVE = 0.10     # m
@@ -91,7 +91,7 @@ def wait_event(node: GripRecorder, kind: str, live_from: np.ndarray | None = Non
                 missing = [t for t, ok in ((node.joy_topic, node.joy_received), (node.pose_topic, node.latest() is not None))
                            if not ok]
                 print(f"  !! nothing received on {', '.join(missing)}: is the Quest launched "
-                      "(ros2 launch oculus_description oculus.launch.py) and the controller tracked?", flush=True)
+                      "(ros2 launch quest_description quest.launch.py) and the controller tracked?", flush=True)
             if live_from is not None and (p := node.latest()) is not None:
                 cm = np.linalg.norm(p - live_from) * 100
                 hint = ("keep going" if cm < 15 else
@@ -134,7 +134,7 @@ def record_axis(node: GripRecorder, axis: str, color: str) -> np.ndarray | None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("pose_topic", nargs="?", default="/oculus_broadcaster/right/pose")
+    parser.add_argument("pose_topic", nargs="?", default="/quest_broadcaster/right/pose")
     parser.add_argument("joy_topic", nargs="?", default=None,
                         help="default: the pose topic with /pose replaced by /joy")
     args, _ = parser.parse_known_args()

@@ -1,6 +1,6 @@
-<library path="controller">
-  <class name="controller/Ros2Controller"
-         type="controller::Ros2Controller"
+<library path="safe_joint_controller">
+  <class name="safe_joint_controller/SafeJointController"
+         type="safe_joint_controller::SafeJointController"
          base_class_type="controller_interface::ControllerInterface">
     <description>ROS 2 Controller with Pinocchio safety checks</description>
   </class>

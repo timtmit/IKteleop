@@ -1,5 +1,5 @@
-#ifndef CONTROLLER__CONTROLLER_HPP_
-#define CONTROLLER__CONTROLLER_HPP_
+#ifndef SAFE_JOINT_CONTROLLER__CONTROLLER_HPP_
+#define SAFE_JOINT_CONTROLLER__CONTROLLER_HPP_
 
 #include <memory>
 #include <string>
@@ -15,7 +15,7 @@
 #include "pinocchio/collision/broadphase-manager.hpp"
 #include "coal/broadphase/broadphase_dynamic_AABB_tree.h"
 
-namespace controller
+namespace safe_joint_controller
 {
 
 using BroadPhaseManager =
@@ -120,6 +120,6 @@ private:
   bool ik_stale_{false};
 };
 
-}  // namespace controller
+}  // namespace safe_joint_controller
 
-#endif  // CONTROLLER__CONTROLLER_HPP_
+#endif  // SAFE_JOINT_CONTROLLER__CONTROLLER_HPP_
