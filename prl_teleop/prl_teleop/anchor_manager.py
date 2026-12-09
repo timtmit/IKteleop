@@ -65,6 +65,14 @@ class AnchorManager:
         self._target = pin.SE3(dR @ self._anchor.rotation, self._anchor.translation + dp)
         return self._target
 
+    def target_velocity(self, linear: np.ndarray, angular: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Controller velocity (Quest frame) -> target velocity (robot base frame), as compute_target maps
+        the poses. Zero while not engaged."""
+        if not self.engaged:
+            return np.zeros(3), np.zeros(3)
+        return (self.position_scale * (self.R_align @ linear),
+                self.rotation_scale * (self.R_align @ angular))
+
     def limit_lag(self, ee_pose: pin.SE3, max_lag: float) -> bool:
         """Shift the anchor so the target is at most `max_lag` (m) from the end-effector: the hand motion
         the robot could not follow is dropped. Returns True if the anchor moved."""
