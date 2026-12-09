@@ -75,7 +75,8 @@ class PoseTarget:
     JUMP_MIN_ANGLE = 0.3       # rad
     JUMP_MAX_ANG_SPEED = 20.0  # rad/s
 
-    def __init__(self, pose_filter: OneEuroPoseFilter, delay: float, max_gap: float = 0.1):
+    def __init__(self, pose_filter: OneEuroPoseFilter, delay: float, max_gap: float = 0.1,
+                 velocity_cutoff: float = 10.0):
         self.filter = pose_filter
         self._delay = delay      # s
         self._max_gap = max_gap  # s
@@ -84,6 +85,8 @@ class PoseTarget:
         # (stamp, raw pose, velocity (linear, angular) or None), the last VEL_LAG
         self._raw: deque[tuple[float, pin.SE3, np.ndarray | None]] = deque(maxlen=self.VEL_LAG)
         self._velocities: dict[float, np.ndarray] = {}  # stamp -> velocity, waiting for its pose
+        self.velocity_cutoff = velocity_cutoff  # Hz, low-pass of the velocity returned by velocity()
+        self._velocity: tuple[float, np.ndarray] | None = None  # (stamp, filtered velocity)
         self.jumps = 0
 
     def set_velocity(self, twist: Twist, stamp: float) -> None:
@@ -97,6 +100,22 @@ class PoseTarget:
             if len(self._velocities) > 8:  # poses not received (controller not tracked)
                 self._velocities.clear()
             self._velocities[stamp] = v
+            # Low-pass: the IMU velocity carries the hand tremor that the pose filter removes.
+            if self._velocity is None or not 0.0 < stamp - self._velocity[0] <= self._max_gap:
+                self._velocity = (stamp, v)
+            else:
+                t0, v0 = self._velocity
+                alpha = 1.0 - np.exp(-2.0 * np.pi * self.velocity_cutoff * (stamp - t0))
+                self._velocity = (stamp, v0 + alpha * (v - v0))
+
+    def velocity(self, now: float) -> tuple[np.ndarray, np.ndarray] | None:
+        """Filtered controller velocity (linear, angular), in the pose frame. None if older than max_gap.
+        The latest one: it lags the pose by ~VEL_LAG samples, about the delay at which get() samples it."""
+        with self._lock:
+            if self._velocity is None or now - self._velocity[0] > self._max_gap:
+                return None
+            v = self._velocity[1]
+            return v[:3].copy(), v[3:].copy()
 
     def set_pose(self, pose: Pose, stamp: float) -> bool:
         """Returns False (pose ignored) if the orientation is not a usable quaternion."""
