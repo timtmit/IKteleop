@@ -35,6 +35,9 @@ POSE_RESAMPLE_DELAY = 0.025  # s, see PoseTarget. 120 Hz stream: latest sample a
 # once free: within BARRIER_ACTIVE_DISTANCE of a collision, the target is kept within MAX_BARRIER_LAG.
 BARRIER_ACTIVE_DISTANCE = COLLISION_MARGIN + 0.005  # m
 MAX_BARRIER_LAG = 0.02      # m
+# Velocity feed-forward (feedforward_gain in teleop.yaml): the lead added to the target is bounded.
+MAX_FEEDFORWARD_LEAD = 0.03      # m
+MAX_FEEDFORWARD_LEAD_ROT = 0.2   # rad
 
 # Quest Joy (oculus_broadcaster): buttons 0 = A/X, 1 = B/Y, 4 = grip; axis 2 = index trigger (0..1).
 DEADMAN_BUTTON = 4
@@ -90,8 +93,13 @@ class PrlTeleopNode(Node):
         def make_filter():
             return OneEuroPoseFilter(*(float(p(n)) for n in _FILTER_ATTRS))
 
-        self.targets = {arm: PoseTarget(make_filter(), delay=POSE_RESAMPLE_DELAY) for arm in self._arm_names}
+        velocity_cutoff = float(p("feedforward_filter_cutoff"))
+        self.targets = {
+            arm: PoseTarget(make_filter(), delay=POSE_RESAMPLE_DELAY, velocity_cutoff=velocity_cutoff)
+            for arm in self._arm_names
+        }
         self._jumps_seen = {arm: 0 for arm in self._arm_names}
+        self._feedforward_gain = float(p("feedforward_gain"))
         self._deadman_stamp = {arm: float("-inf") for arm in self._arm_names}  # last "held" Joy
         self._scale_pressed = {arm: (False, False) for arm in self._arm_names}
         self._home_stamp = {arm: float("-inf") for arm in self._arm_names}  # last Joy with HOME_BUTTON held
@@ -107,7 +115,7 @@ class PrlTeleopNode(Node):
             arm: ActionClient(self, GripperCommand, f"/{arm}_gripper_controller/gripper_cmd")
             for arm in self._arm_names
         }
-        self.add_on_set_parameters_callback(self._on_set_filter_params)  # ros2 param set filter_* live
+        self.add_on_set_parameters_callback(self._on_set_params)  # ros2 param set filter_* / feedforward_gain live
 
         # Quest -> robot axes, row-major: d_robot = align_matrix @ d_quest (see calibrate_axes).
         align = np.array(p("align_matrix"), dtype=float).reshape(3, 3)
@@ -261,13 +269,21 @@ class PrlTeleopNode(Node):
         # A dead broadcaster/topic counts as released.
         return time.monotonic() - self._deadman_stamp[arm] <= TARGET_TIMEOUT
 
-    def _on_set_filter_params(self, params) -> SetParametersResult:
+    def _on_set_params(self, params) -> SetParametersResult:
         updates = {_FILTER_ATTRS[q.name]: float(q.value) for q in params if q.name in _FILTER_ATTRS}
         for target in self.targets.values():
             for attr, value in updates.items():
                 setattr(target.filter, attr, value)
         if updates:
             self.get_logger().info(f"filter updated: {updates}")
+        for q in params:
+            if q.name == "feedforward_gain":
+                self._feedforward_gain = float(np.clip(q.value, 0.0, 1.0))
+                self.get_logger().info(f"feedforward_gain = {self._feedforward_gain:.2f}")
+            elif q.name == "feedforward_filter_cutoff":
+                for target in self.targets.values():
+                    target.velocity_cutoff = float(q.value)
+                self.get_logger().info(f"feedforward_filter_cutoff = {float(q.value):.1f} Hz")
         return SetParametersResult(successful=True)
 
     def _on_joint_states(self, msg: JointState) -> None:
@@ -368,6 +384,25 @@ class PrlTeleopNode(Node):
             throttle_duration_sec=1.0)
         return tracker.compute_target(controller_pose)
 
+    def _feedforward(self, arm: str, tracker: AnchorManager, target: pin.SE3) -> pin.SE3:
+        """Target sent to the IK: `target` led by the controller velocity * dt / IK_GAIN.
+
+        The IK closes IK_GAIN of the error per tick, so a target moving at v is followed v * dt / IK_GAIN
+        behind; with the lead it is followed without lag (feedforward_gain = 1). The velocity is the one the
+        controller measures (IMU, low-pass filtered), mapped to the robot like the pose. The collision
+        barrier and the joint limits still bound the IK step."""
+        if self._feedforward_gain <= 0.0 or not tracker.engaged:
+            return target
+        velocity = self.targets[arm].velocity(self._now())
+        if velocity is None:  # no velocity (older APK) or controller not tracked
+            return target
+        linear, angular = tracker.target_velocity(*velocity)
+        k = self._feedforward_gain / (IK_GAIN * RATE_HZ)
+        lead, lead_rot = k * linear, k * angular  # angular: base frame
+        lead *= min(1.0, MAX_FEEDFORWARD_LEAD / max(float(np.linalg.norm(lead)), 1e-9))
+        lead_rot *= min(1.0, MAX_FEEDFORWARD_LEAD_ROT / max(float(np.linalg.norm(lead_rot)), 1e-9))
+        return pin.SE3(pin.exp3(lead_rot) @ target.rotation, target.translation + lead)
+
     def _tick(self) -> None:
         for arm in self._arm_names:
             self._update_gripper(arm)  # independent of the IK and of the dead-man
@@ -406,6 +441,7 @@ class PrlTeleopNode(Node):
             poses[arm] = tracker.compute_target(controller_pose if tracker.engaged else None)
             if tracker.engaged and self.solver.barriers:
                 poses[arm] = self._drop_blocked_lag(arm, tracker, controller_pose, poses[arm])
+            poses[arm] = self._feedforward(arm, tracker, poses[arm])
 
         # Return to home (hold-to-run), only while no arm is tracking.
         homing = [arm for arm in self._arm_names if self._home_held(arm)] if self._home_q is not None else []
