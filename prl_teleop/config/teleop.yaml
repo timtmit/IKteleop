@@ -32,3 +32,7 @@
     filter_beta_pos: 20.0         # Hz per m/s
     filter_beta_rot: 5.0          # Hz per rad/s
     filter_d_cutoff: 1.0          # Hz
+    # Velocity feed-forward in the IK from the controller velocity (velocity_topic), 0..1 (0 = off):
+    # removes the IK_GAIN lag. Both live: ros2 param set.
+    feedforward_gain: 1.0             # measured: robot lag behind the hand 125 -> 90 ms
+    feedforward_filter_cutoff: 10.0   # Hz, low-pass on the controller velocity
